@@ -19,7 +19,7 @@ use crate::features::workspace::{
     GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9,
     NewCanvasTab, NewTab, NewTerminalTab, NextAgent, NextTab, NextWorkspace, PrevAgent, PrevTab,
     PrevWorkspace, Quit, ReopenClosed, SplitDown, SplitRight, TilePane, ToggleCompactSidebar,
-    ToggleSidebar, Workspace,
+    ToggleSidebar, ToggleTitleBar, Workspace,
 };
 use crate::features::workspace::{
     ExitPaneMode, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, ResizePaneDown,
@@ -591,6 +591,7 @@ crate::app::shortcuts::define_shortcuts! {
     #[cfg(not(target_os = "macos"))]
     ("Workspaces & tabs", "Focus previous pane (alternative)", "shift-f6", FocusPrevPane, None),
     ("Navigation", "Toggle Files sidebar", command("cmd-b", "ctrl-b"), ToggleSidebar, None),
+    ("Navigation", "Toggle title bar", command("cmd-shift-m", "ctrl-shift-m"), ToggleTitleBar, None),
     ("Workspaces & tabs", "Go to tab 1", command("cmd-1", "ctrl-1"), ActivateTab1, None),
     ("Workspaces & tabs", "Go to tab 2", command("cmd-2", "ctrl-2"), ActivateTab2, None),
     ("Workspaces & tabs", "Go to tab 3", command("cmd-3", "ctrl-3"), ActivateTab3, None),
@@ -1164,7 +1165,7 @@ mod tests {
 
         use crate::features::session;
         use crate::features::workspace::{
-            NewTab, OpenWorkspaces, ToggleCompactSidebar, ToggleSidebar,
+            NewTab, OpenWorkspaces, ToggleCompactSidebar, ToggleSidebar, ToggleTitleBar,
         };
 
         cx.update(gpui_kit::init);
@@ -1184,6 +1185,10 @@ mod tests {
         };
         assert_eq!(keys(cx, &OpenWorkspaces, None), shown("⌃⌘K", "Ctrl+Alt+K"));
         assert_eq!(keys(cx, &ToggleSidebar, None), shown("⌘B", "Ctrl+B"));
+        assert_eq!(
+            keys(cx, &ToggleTitleBar, None),
+            shown("⇧⌘M", "Ctrl+Shift+M")
+        );
         assert_eq!(keys(cx, &NewTab, None), shown("⌘T", "Ctrl+T"));
         let in_session = Some(session::CONTEXT);
         assert_eq!(keys(cx, &NewTab, in_session), shown("⌘N", "Ctrl+N"));
