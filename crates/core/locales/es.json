@@ -24,6 +24,8 @@
   "settings.appearance.layout.choice_icon_rail": "Barra de iconos",
   "settings.appearance.layout.right_panel": "Panel derecho",
   "settings.appearance.layout.right_panel_hint": "Muestra la vista activa de Files, Git, History o Engram.",
+  "settings.appearance.layout.title_bar": "Barra de título",
+  "settings.appearance.layout.title_bar_hint": "Oculta, su espacio pasa a los agentes y terminales; Ctrl+Shift+M (⇧⌘M) la vuelve a mostrar.",
   "settings.appearance.layout.title_utilities": "Utilidades de la barra de título",
   "settings.appearance.layout.title_utilities_hint": "Diseño de paneles, música, bandeja y notificaciones.",
   "settings.appearance.layout.original_controls": "Controles originales",

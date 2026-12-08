@@ -307,7 +307,7 @@ Tabs have exactly one effective placement: horizontal or vertical. Neither both 
 
 There is no Hidden setting for tabs. A legacy hidden preference restores its saved orientation. Compacting vertical navigation keeps access to its tabs; switching orientations replaces one presentation atomically with the other. Derive the title bar, navigator, settings preview and command state from the same presentation decision. A layout transition must not duplicate tabs, agents, panes or persisted state, or remove both tab presentations. Automatic adaptation must respect this invariant; if space is insufficient, compact the vertical navigator or use the horizontal presentation without losing access to tabs.
 
-The user may hide the title bar (**Toggle title bar**, saved with the layout preset). The panes then start one row gap below the window's top edge, and overlays, scrims, rails and docks measure from that edge instead of assuming a 36 px bar. Only the command or its shortcut brings the bar back; nothing reveals it automatically.
+The user may hide the title bar (**Toggle title bar**, saved with the layout preset). The panes then start one row gap below the window's top edge, and overlays, scrims, rails and docks measure from that edge instead of assuming a 36 px bar. Only the command, its shortcut or the Title bar switch in Configuration brings the bar back; nothing reveals it automatically. The settings preview omits the bar while it is hidden.
 
 ### Dense lists, trees and graphs
 

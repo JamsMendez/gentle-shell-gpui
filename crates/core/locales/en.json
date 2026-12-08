@@ -24,6 +24,8 @@
   "settings.appearance.layout.choice_icon_rail": "Icon rail",
   "settings.appearance.layout.right_panel": "Right panel",
   "settings.appearance.layout.right_panel_hint": "Show the active Files, Git, History or Engram view.",
+  "settings.appearance.layout.title_bar": "Title bar",
+  "settings.appearance.layout.title_bar_hint": "Hidden, its room goes to agents and terminals; Ctrl+Shift+M (⇧⌘M) brings it back.",
   "settings.appearance.layout.title_utilities": "Title bar utilities",
   "settings.appearance.layout.title_utilities_hint": "Pane layout, music, tray and notifications.",
   "settings.appearance.layout.original_controls": "Original controls",

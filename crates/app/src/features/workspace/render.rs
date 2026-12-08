@@ -1477,6 +1477,33 @@ pub(super) mod tests {
         });
     }
 
+    /// Configuration's title bar switch sends the edited presets; the window
+    /// hides or shows its bar as they say.
+    #[gpui_kit::test]
+    fn the_settings_switch_hides_and_shows_the_title_bar(cx: &mut TestAppContext) {
+        let space = Space::new("Switch".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let mut profiles = workspace.read_with(&cx, |ws, cx| ws.presentation_snapshot(cx));
+
+        profiles.current_mut().title_bar_hidden = true;
+        let hidden = profiles.clone();
+        workspace.update_in(&mut cx, |ws, window, cx| {
+            ws.apply_presentation(hidden, window, cx)
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("title-bar-actions").is_none());
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.layout_profiles.current().title_bar_hidden)
+        });
+
+        profiles.current_mut().title_bar_hidden = false;
+        workspace.update_in(&mut cx, |ws, window, cx| {
+            ws.apply_presentation(profiles, window, cx)
+        });
+        draw(&mut cx);
+        assert!(shown_whole("title-bar-actions", &mut cx).is_some());
+    }
+
     #[test]
     fn drag_at_window_cap_preserves_saved_width() {
         // Tabs and Files both measure the pointer as a width from their outer
