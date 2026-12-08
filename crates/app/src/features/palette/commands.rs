@@ -529,6 +529,16 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             PaletteAction::ToggleCompactSidebar,
         ));
     }
+    rows.push(row(
+        IconName::PanelTop,
+        t("palette.commands.toggle_title_bar"),
+        keyed(
+            t("palette.commands.toggle_title_bar_why"),
+            &ws::ToggleTitleBar,
+            None,
+        ),
+        PaletteAction::ToggleTitleBar,
+    ));
     rows
 }
 
@@ -876,6 +886,18 @@ mod tests {
                 PaletteAction::NewTab
             ))
         );
+    }
+
+    /// Hiding the title bar is offered whatever the tab layout.
+    #[gpui::test]
+    fn the_title_bar_command_is_offered_in_both_layouts(cx: &mut TestAppContext) {
+        let detail = "Give the title bar's room to agents and terminals, or bring it back";
+        for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
+            assert_eq!(
+                row(cx, layout, "Hide or show the title bar"),
+                Some((detail.to_string(), PaletteAction::ToggleTitleBar))
+            );
+        }
     }
 
     /// A row names the keys bound to its command right now: none while

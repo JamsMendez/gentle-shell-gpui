@@ -83,6 +83,7 @@ impl Workspace {
         Some(
             h_flex()
                 .id("workspace-chip")
+                .debug_selector(|| "workspace-chip".into())
                 .h(rems(TITLE_ITEM / 16.))
                 .pl(rems(5. / 16.))
                 .pr(rems(6. / 16.))

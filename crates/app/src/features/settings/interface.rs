@@ -233,71 +233,74 @@ fn layout_preview(profile: &LayoutProfile, height: f32, cx: &App) -> Div {
         .border_color(ui::border())
         .bg(ui::well())
         .overflow_hidden()
-        .child(
-            h_flex()
-                .h(rems(23. / 16.))
-                .flex_none()
-                .px_1()
-                .gap_1()
-                .border_b_1()
-                .border_color(ui::border())
-                .bg(ui::surface())
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .overflow_hidden()
-                        .when(horizontal, |d| {
-                            d.child(
-                                div()
-                                    .w(rems(28. / 16.))
-                                    .h(rems(12. / 16.))
-                                    .rounded_sm()
-                                    .bg(ui::accent().opacity(0.24))
-                                    .border_1()
-                                    .border_color(ui::accent().opacity(0.45)),
-                            )
-                            .child(
-                                div()
-                                    .w(rems(20. / 16.))
-                                    .h(rems(12. / 16.))
-                                    .rounded_sm()
-                                    .bg(ui::raised()),
-                            )
-                            .child(preview_icon(IconName::Plus))
-                        })
-                        .when(vertical, |d| {
-                            d.child(
-                                div()
-                                    .text_size(rems(9. / 16.))
-                                    .text_color(ui::muted())
-                                    .child(language::text(
-                                        cx,
-                                        "settings.appearance.layout.preview_workspace",
-                                    )),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .gap_0p5()
-                        .overflow_hidden()
-                        .when(profile.title_utilities, |d| {
-                            d.child(preview_icon(IconName::Layers))
-                        })
-                        .children(preview_shortcuts(profile, ToolPlacement::Title, 4))
-                        .when(profile.original_controls, |d| {
-                            d.child(preview_icon(IconName::PanelLeft))
-                        })
-                        .child(preview_icon(IconName::Command))
-                        .when(profile.original_controls, |d| {
-                            d.child(preview_icon(IconName::Settings))
-                                .child(preview_icon(IconName::PanelRight))
-                        }),
-                ),
-        )
+        // A hidden title bar leaves the panes at the top, as in the window.
+        .when(!profile.title_bar_hidden, |d| {
+            d.child(
+                h_flex()
+                    .h(rems(23. / 16.))
+                    .flex_none()
+                    .px_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(ui::border())
+                    .bg(ui::surface())
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .overflow_hidden()
+                            .when(horizontal, |d| {
+                                d.child(
+                                    div()
+                                        .w(rems(28. / 16.))
+                                        .h(rems(12. / 16.))
+                                        .rounded_sm()
+                                        .bg(ui::accent().opacity(0.24))
+                                        .border_1()
+                                        .border_color(ui::accent().opacity(0.45)),
+                                )
+                                .child(
+                                    div()
+                                        .w(rems(20. / 16.))
+                                        .h(rems(12. / 16.))
+                                        .rounded_sm()
+                                        .bg(ui::raised()),
+                                )
+                                .child(preview_icon(IconName::Plus))
+                            })
+                            .when(vertical, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(rems(9. / 16.))
+                                        .text_color(ui::muted())
+                                        .child(language::text(
+                                            cx,
+                                            "settings.appearance.layout.preview_workspace",
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_0p5()
+                            .overflow_hidden()
+                            .when(profile.title_utilities, |d| {
+                                d.child(preview_icon(IconName::Layers))
+                            })
+                            .children(preview_shortcuts(profile, ToolPlacement::Title, 4))
+                            .when(profile.original_controls, |d| {
+                                d.child(preview_icon(IconName::PanelLeft))
+                            })
+                            .child(preview_icon(IconName::Command))
+                            .when(profile.original_controls, |d| {
+                                d.child(preview_icon(IconName::Settings))
+                                    .child(preview_icon(IconName::PanelRight))
+                            }),
+                    ),
+            )
+        })
         .child(
             h_flex()
                 .flex_1()
@@ -736,6 +739,14 @@ impl SettingsView {
             language::text(cx, "settings.appearance.layout.right_panel_hint"),
             profile.sidebar_visible,
             |p, visible| p.sidebar_visible = visible,
+            cx,
+        ))
+        .child(visibility_row(
+            "layout-title-bar",
+            language::text(cx, "settings.appearance.layout.title_bar"),
+            language::text(cx, "settings.appearance.layout.title_bar_hint"),
+            !profile.title_bar_hidden,
+            |p, visible| p.title_bar_hidden = !visible,
             cx,
         ))
         .child(visibility_row(
