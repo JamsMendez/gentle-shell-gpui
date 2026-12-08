@@ -423,6 +423,24 @@ impl Workspace {
         self.toggle_sidebar_compact(cx);
     }
 
+    pub(super) fn on_toggle_title_bar(
+        &mut self,
+        _: &ToggleTitleBar,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_title_bar(cx);
+    }
+
+    /// Hide the title bar so the panes take its room, or bring it back.
+    /// Saved with the active layout preset.
+    pub(super) fn toggle_title_bar(&mut self, cx: &mut Context<Self>) {
+        let profile = self.layout_profiles.current_mut();
+        profile.title_bar_hidden = !profile.title_bar_hidden;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     pub(super) fn request_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_visible && self.files_sidebar_motion.suspended {
             self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());

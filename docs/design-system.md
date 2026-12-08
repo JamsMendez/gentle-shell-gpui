@@ -292,20 +292,22 @@ Panel coexistence is a workspace-level decision. A tool cannot independently tak
 | Surface | Coexistence rule |
 | --- | --- |
 | Activity rails | May coexist on either side if the remaining workspace fits; empty rails take no space. Keep access to tools through Commands when a rail is not shown. |
-| Workspace navigator | Owns the vertical tab presentation. May compact to a rail with usable tab entries, but must not disappear while tabs are vertical. Horizontal tabs use the title-bar workspace switcher instead. |
+| Workspace navigator | Owns the vertical tab presentation. May compact to a rail with usable tab entries, but must not disappear while tabs are vertical. Horizontal tabs use the title-bar workspace switcher instead; with vertical tabs the navigator is the only workspace switcher in the window. |
 | Files, Changes, Branches, Git History, Engram, Agents | The right tool dock is a shared slot; switching tools replaces the displayed view in that slot, not the underlying workspace or its sessions. |
 | Additional browser/device or other auxiliary docks | Coexist only when the total space budget permits. Define a compact or on-demand presentation rather than squeezing the primary workspace below its minimum. |
 | Overlay screens | Use the established screen/scrim pattern; fit the available bounds and keep close/back actions accessible. Do not create a second persistent dock merely to show a screen. |
 
-Tabs have exactly one effective placement: horizontal or vertical. Neither both nor neither is a valid state, including during layout transitions. Keep the existing title-bar workspace switcher in both orientations.
+Tabs have exactly one effective placement: horizontal or vertical. Neither both nor neither is a valid state, including during layout transitions. The title-bar workspace switcher belongs to the horizontal presentation: with vertical tabs the navigator already lists every workspace, so the title bar does not repeat it. The ⌃⌘K switcher stays available in both orientations.
 
 | Requested tabs | Title-bar workspace switcher | Horizontal tab strip | Vertical navigator |
 | --- | --- | --- | --- |
 | Horizontal | Yes | Current workspace's tabs | No |
-| Vertical (expanded) | Yes | No | Workspaces grouped with their tabs |
-| Vertical (compact) | Yes | No | Workspace groups and usable compact tab entries |
+| Vertical (expanded) | No | No | Workspaces grouped with their tabs |
+| Vertical (compact) | No | No | Workspace groups and usable compact tab entries |
 
 There is no Hidden setting for tabs. A legacy hidden preference restores its saved orientation. Compacting vertical navigation keeps access to its tabs; switching orientations replaces one presentation atomically with the other. Derive the title bar, navigator, settings preview and command state from the same presentation decision. A layout transition must not duplicate tabs, agents, panes or persisted state, or remove both tab presentations. Automatic adaptation must respect this invariant; if space is insufficient, compact the vertical navigator or use the horizontal presentation without losing access to tabs.
+
+The user may hide the title bar (**Toggle title bar**, saved with the layout preset). The panes then start one row gap below the window's top edge, and overlays, scrims, rails and docks measure from that edge instead of assuming a 36 px bar. Only the command or its shortcut brings the bar back; nothing reveals it automatically.
 
 ### Dense lists, trees and graphs
 

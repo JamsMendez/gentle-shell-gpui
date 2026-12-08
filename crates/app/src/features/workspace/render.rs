@@ -7,6 +7,27 @@ use crate::shared::language;
 /// The title bar's height; overlay screens open below it.
 pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
 
+impl Workspace {
+    /// The title bar's height at 100%: zero while the profile hides it.
+    pub(super) fn title_bar_height(&self) -> f32 {
+        if self.layout_profiles.current().title_bar_hidden {
+            0.
+        } else {
+            TITLE_BAR_HEIGHT
+        }
+    }
+
+    /// Where the body row's content starts at 100%: below the title bar, or
+    /// one row gap below the window's top edge while the bar is hidden.
+    pub(super) fn chrome_top(&self) -> f32 {
+        if self.layout_profiles.current().title_bar_hidden {
+            responsive::ROW_GAP
+        } else {
+            TITLE_BAR_HEIGHT
+        }
+    }
+}
+
 /// Paint and clip the content inside the width allocated by the row; `edge`
 /// is the panel border's color ([`crate::shared::panel_borders::edge`]).
 fn sidebar_surface(side: Side, edge: Hsla, content: impl IntoElement) -> Div {
@@ -250,6 +271,10 @@ impl Render for Workspace {
         let right_rail = profile.has(ToolPlacement::Right);
         let title_utilities = profile.title_utilities;
         let original_controls = profile.original_controls;
+        let title_bar_hidden = profile.title_bar_hidden;
+        // Overlays open below the bar; rails start where the body row does.
+        let title_bar_top = self.title_bar_height();
+        let chrome_top = self.chrome_top();
         let profile_has_title = profile.has(ToolPlacement::Title);
         let navigation_visible = self.tabs_sidebar_visible();
         // Agents is owned by a session but uses the same workspace modal layer.
@@ -297,7 +322,7 @@ impl Render for Workspace {
             (
                 floating_width * scale,
                 f32::from(window.viewport_size().height),
-                TITLE_BAR_HEIGHT * scale,
+                title_bar_top * scale,
             ),
             browser_pane_zoom,
             cx,
@@ -485,6 +510,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_prev_pane))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_compact_sidebar))
+            .on_action(cx.listener(Self::on_toggle_title_bar))
             .on_action(cx.listener(Self::on_browse_tabs))
             .on_action(cx.listener(Self::on_open_providers))
             .on_action(cx.listener(Self::on_open_sessions))
@@ -557,256 +583,280 @@ impl Render for Workspace {
                     .inset_0(),
                 )
             })
-            .child(
-                TitleBar::new()
-                    // Linux draws its own close button, which would remove
-                    // the window without the platform's should-close check.
-                    .on_close_window(
-                        cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
-                    )
-                    .h(rems(TITLE_BAR_HEIGHT / 16.))
-                    .bg(gpui_kit::transparent_black())
-                    .child(
-                        h_flex()
-                            // Fill gpui-component's bar without counting toward
-                            // its width: `w_full` there resolves against the
-                            // content and pushed the buttons out of the window.
-                            .flex_1()
-                            .w_0()
-                            .min_w_0()
-                            .pr_2()
-                            .gap_3()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .id("title-bar-chip-strip")
-                                    .gap_2()
-                                    .flex_1()
-                                    // Width 0: the tabs take what the buttons leave.
-                                    .w_0()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_empty_area_menu(event.position, window, cx);
-                                        }),
-                                    )
-                                    .children(self.render_workspace_chip(cx))
-                                    // New tabs sit at the sidebar's foot (Agent,
-                                    // Terminal) and on each rail workspace's +.
-                                    .when(vertical_tabs, |row| {
-                                        row.child(Self::new_workspace_button(
-                                            "title-new-workspace",
-                                            IconName::Plus,
-                                            cx,
-                                        ))
-                                    })
-                                    .when(horizontal_tabs, |row| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .w(px(1.))
-                                                .h(rems(14. / 16.))
-                                                .bg(ui::border()),
+            .when(!title_bar_hidden, |root| {
+                root.child(
+                    TitleBar::new()
+                        // Linux draws its own close button, which would remove
+                        // the window without the platform's should-close check.
+                        .on_close_window(
+                            cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
+                        )
+                        .h(rems(TITLE_BAR_HEIGHT / 16.))
+                        .bg(gpui_kit::transparent_black())
+                        .child(
+                            h_flex()
+                                // Fill gpui-component's bar without counting toward
+                                // its width: `w_full` there resolves against the
+                                // content and pushed the buttons out of the window.
+                                .flex_1()
+                                .w_0()
+                                .min_w_0()
+                                .pr_2()
+                                .gap_3()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .id("title-bar-chip-strip")
+                                        .gap_2()
+                                        .flex_1()
+                                        // Width 0: the tabs take what the buttons leave.
+                                        .w_0()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                |this, event: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_empty_area_menu(
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
                                         )
-                                        .child(self.render_tabs(cx))
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .debug_selector(|| "title-bar-actions".into())
-                                    .flex_none()
-                                    .gap_1()
-                                    // Without this, Windows answers clicks on these
-                                    // buttons as title-bar drags (HTCAPTION).
-                                    .occlude()
-                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    // First in this group, which never shrinks: the
-                                    // tabs to its left yield before it does.
-                                    .children(self.render_host_chip(cx))
-                                    // Tern keeps pane layout in the title bar, so
-                                    // panes carry no header: one menu acts on the
-                                    // focused pane, each entry with its shortcut.
-                                    .when(title_utilities && self.tab().is_some(), |d| {
-                                        d.child(self.render_layout_menu(cx)).child(
-                                            div()
-                                                .w(px(1.))
-                                                .h(rems(14. / 16.))
-                                                .mx_1()
-                                                .bg(ui::border()),
-                                        )
-                                    })
-                                    .when(self.pane_mode, |d| {
-                                        d.child(
-                                            h_flex()
-                                                .gap_1()
-                                                .child(ui::chip(
-                                                    language::text(cx, "workspace.pane_mode"),
-                                                    ui::petal(),
-                                                ))
-                                                .child(ui::kbd("esc")),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(1.))
-                                                .h(rems(14. / 16.))
-                                                .mx_1()
-                                                .bg(ui::border()),
-                                        )
-                                    })
-                                    .when_some(
-                                        crate::features::app_update::badge(cx),
-                                        |d, (label, tip)| {
-                                            d.child(
+                                        // Vertical tabs leave the workspace chip and
+                                        // its + to the navigator; the strip stays as
+                                        // drag area and right-click menu.
+                                        .when(!vertical_tabs, |row| {
+                                            row.children(self.render_workspace_chip(cx))
+                                        })
+                                        .when(horizontal_tabs, |row| {
+                                            row.child(
                                                 div()
-                                                    .id("app-update-pill")
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.opacity(0.8))
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(tip.clone()).build(window, cx)
-                                                    })
+                                                    .flex_none()
+                                                    .w(px(1.))
+                                                    .h(rems(14. / 16.))
+                                                    .bg(ui::border()),
+                                            )
+                                            .child(self.render_tabs(cx))
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .debug_selector(|| "title-bar-actions".into())
+                                        .flex_none()
+                                        .gap_1()
+                                        // Without this, Windows answers clicks on these
+                                        // buttons as title-bar drags (HTCAPTION).
+                                        .occlude()
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        // First in this group, which never shrinks: the
+                                        // tabs to its left yield before it does.
+                                        .children(self.render_host_chip(cx))
+                                        // Tern keeps pane layout in the title bar, so
+                                        // panes carry no header: one menu acts on the
+                                        // focused pane, each entry with its shortcut.
+                                        .when(title_utilities && self.tab().is_some(), |d| {
+                                            d.child(self.render_layout_menu(cx)).child(
+                                                div()
+                                                    .w(px(1.))
+                                                    .h(rems(14. / 16.))
+                                                    .mx_1()
+                                                    .bg(ui::border()),
+                                            )
+                                        })
+                                        .when(self.pane_mode, |d| {
+                                            d.child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(ui::chip(
+                                                        language::text(cx, "workspace.pane_mode"),
+                                                        ui::petal(),
+                                                    ))
+                                                    .child(ui::kbd("esc")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(1.))
+                                                    .h(rems(14. / 16.))
+                                                    .mx_1()
+                                                    .bg(ui::border()),
+                                            )
+                                        })
+                                        .when_some(
+                                            crate::features::app_update::badge(cx),
+                                            |d, (label, tip)| {
+                                                d.child(
+                                                    div()
+                                                        .id("app-update-pill")
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.8))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(tip.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.open_app_updates(window, cx)
+                                                            },
+                                                        ))
+                                                        .child(ui::chip(label, ui::accent())),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            title_utilities || self.music.read(cx).is_open(),
+                                            |d| {
+                                                d.children(crate::features::music::title_button(
+                                                    &self.music,
+                                                    cx,
+                                                ))
+                                            },
+                                        )
+                                        .when(title_utilities && original_controls, |d| {
+                                            d.children(self.render_devices_button(cx))
+                                        })
+                                        .children(self.render_tray(cx))
+                                        .when(title_utilities, |d| {
+                                            d.child({
+                                                let weak = cx.entity().downgrade();
+                                                div()
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
                                                     })
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_app_updates(window, cx)
-                                                    }))
-                                                    .child(ui::chip(label, ui::accent())),
-                                            )
-                                        },
-                                    )
-                                    .when(title_utilities || self.music.read(cx).is_open(), |d| {
-                                        d.children(crate::features::music::title_button(
-                                            &self.music,
-                                            cx,
-                                        ))
-                                    })
-                                    .when(title_utilities && original_controls, |d| {
-                                        d.children(self.render_devices_button(cx))
-                                    })
-                                    .children(self.render_tray(cx))
-                                    .when(title_utilities, |d| {
-                                        d.child({
-                                            let weak = cx.entity().downgrade();
-                                            div()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .child(notices::bell(
-                                                    &self.notices,
-                                                    Rc::new({
-                                                        let weak = weak.clone();
-                                                        move |pane, window, cx| {
-                                                            let _ = weak.update(cx, |this, cx| {
-                                                                this.reveal_pane(pane, window, cx)
-                                                            });
-                                                        }
-                                                    }),
-                                                    Rc::new(move |origin, cx| {
-                                                        weak.upgrade().map_or(
-                                                            notices::Reach::Open,
-                                                            |this| {
-                                                                this.read(cx).notice_reach(origin)
-                                                            },
-                                                        )
-                                                    }),
-                                                    cx,
-                                                ))
+                                                    .child(notices::bell(
+                                                        &self.notices,
+                                                        Rc::new({
+                                                            let weak = weak.clone();
+                                                            move |pane, window, cx| {
+                                                                let _ =
+                                                                    weak.update(cx, |this, cx| {
+                                                                        this.reveal_pane(
+                                                                            pane, window, cx,
+                                                                        )
+                                                                    });
+                                                            }
+                                                        }),
+                                                        Rc::new(move |origin, cx| {
+                                                            weak.upgrade().map_or(
+                                                                notices::Reach::Open,
+                                                                |this| {
+                                                                    this.read(cx)
+                                                                        .notice_reach(origin)
+                                                                },
+                                                            )
+                                                        }),
+                                                        cx,
+                                                    ))
+                                            })
                                         })
-                                    })
-                                    .when(profile_has_title, |d| {
-                                        d.child(self.render_title_shortcuts(cx))
-                                    })
-                                    .child(
-                                        ActionButton::new("open-floating-terminal")
-                                            .debug_selector(|| "title-floating-terminal".into())
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(IconName::SquareTerminal))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(
-                                                    cx,
-                                                    "workspace.floating_terminal.open",
-                                                ),
-                                                &ToggleFloatingTerminal,
-                                                None,
-                                                cx,
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_toggle_floating_terminal(
-                                                    &ToggleFloatingTerminal,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                    .child(
-                                        ActionButton::new("open-palette")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(IconName::Command))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(cx, "workspace.palette.commands"),
-                                                &OpenPalette,
-                                                None,
-                                                cx,
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_open_palette(&OpenPalette, window, cx)
-                                            })),
-                                    )
-                                    // The screens behind one menu; it's lit while
-                                    // one of them is open.
-                                    .when(original_controls, |d| {
-                                        d.child(self.render_screens_menu(cx))
-                                    })
-                                    .when(original_controls && has_files_sidebar, |d| {
-                                        d.child(
-                                            ActionButton::new("toggle-sidebar")
+                                        .when(profile_has_title, |d| {
+                                            d.child(self.render_title_shortcuts(cx))
+                                        })
+                                        .child(
+                                            ActionButton::new("open-floating-terminal")
+                                                .debug_selector(|| "title-floating-terminal".into())
                                                 .ghost()
                                                 .xsmall()
-                                                .icon(Icon::new(
-                                                    if self.sidebar_visible
-                                                        && !self.files_sidebar_motion.suspended
-                                                    {
-                                                        IconName::PanelRightClose
-                                                    } else {
-                                                        IconName::PanelRightOpen
-                                                    },
-                                                ))
+                                                .icon(Icon::new(IconName::SquareTerminal))
                                                 .tooltip(ui::with_action_keys(
                                                     &language::text(
                                                         cx,
-                                                        if self.sidebar_visible
-                                                            && !self.files_sidebar_motion.suspended
-                                                        {
-                                                            "workspace.sidebar.files_hide"
-                                                        } else {
-                                                            "workspace.sidebar.files_show"
-                                                        },
+                                                        "workspace.floating_terminal.open",
                                                     ),
-                                                    &ToggleSidebar,
+                                                    &ToggleFloatingTerminal,
                                                     None,
                                                     cx,
                                                 ))
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.request_sidebar(window, cx)
+                                                    this.on_toggle_floating_terminal(
+                                                        &ToggleFloatingTerminal,
+                                                        window,
+                                                        cx,
+                                                    )
                                                 })),
                                         )
-                                    }),
-                            ),
-                    ),
-            )
+                                        .child(
+                                            ActionButton::new("open-palette")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(Icon::new(IconName::Command))
+                                                .tooltip(ui::with_action_keys(
+                                                    &language::text(
+                                                        cx,
+                                                        "workspace.palette.commands",
+                                                    ),
+                                                    &OpenPalette,
+                                                    None,
+                                                    cx,
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.on_open_palette(&OpenPalette, window, cx)
+                                                })),
+                                        )
+                                        // The screens behind one menu; it's lit while
+                                        // one of them is open.
+                                        .when(original_controls, |d| {
+                                            d.child(self.render_screens_menu(cx))
+                                        })
+                                        .when(original_controls && has_files_sidebar, |d| {
+                                            d.child(
+                                                ActionButton::new("toggle-sidebar")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Icon::new(
+                                                        if self.sidebar_visible
+                                                            && !self.files_sidebar_motion.suspended
+                                                        {
+                                                            IconName::PanelRightClose
+                                                        } else {
+                                                            IconName::PanelRightOpen
+                                                        },
+                                                    ))
+                                                    .tooltip(ui::with_action_keys(
+                                                        &language::text(
+                                                            cx,
+                                                            if self.sidebar_visible
+                                                                && !self
+                                                                    .files_sidebar_motion
+                                                                    .suspended
+                                                            {
+                                                                "workspace.sidebar.files_hide"
+                                                            } else {
+                                                                "workspace.sidebar.files_show"
+                                                            },
+                                                        ),
+                                                        &ToggleSidebar,
+                                                        None,
+                                                        cx,
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.request_sidebar(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .px_1p5()
                     .pb_1p5()
+                    // Without the bar the panes keep the window's edge gap.
+                    .when(title_bar_hidden, |row| row.pt_1p5())
                     .gap_1p5()
                     .on_drag_move(cx.listener(
                         |this, event: &DragMoveEvent<SidebarDrag>, window, cx| {
@@ -939,7 +989,7 @@ impl Render for Workspace {
                         .id("responsive-tool-overlay")
                         .track_focus(&self.right_sidebar_focus)
                         .absolute()
-                        .top(rems((TITLE_BAR_HEIGHT + responsive::ROW_GAP) / 16.))
+                        .top(rems((chrome_top + responsive::ROW_GAP) / 16.))
                         .bottom(rems(responsive::ROW_GAP / 16.))
                         .right(rems(
                             (responsive::ROW_GAP + if right_rail { rail_width } else { 0. }) / 16.,
@@ -983,7 +1033,7 @@ impl Render for Workspace {
             .children(self.render_context_menu(cx))
             .children(
                 self.which_key_hint(cx)
-                    .map(|hint| which_key::panel(&hint, cx)),
+                    .map(|hint| which_key::panel(&hint, chrome_top, cx)),
             )
             .children(browser_dock_drag)
             // Dim the entire workspace body once. Insetting the scrim along
@@ -993,7 +1043,7 @@ impl Render for Workspace {
                 root.child(
                     div()
                         .absolute()
-                        .top(rems(TITLE_BAR_HEIGHT / 16.))
+                        .top(rems(title_bar_top / 16.))
                         .left_0()
                         .right_0()
                         .bottom_0()
@@ -1024,7 +1074,7 @@ impl Render for Workspace {
                 // The full-width scrim is painted separately above the body.
                 div()
                     .absolute()
-                    .top(rems(TITLE_BAR_HEIGHT / 16.))
+                    .top(rems(title_bar_top / 16.))
                     .left(rems(if left_rail {
                         (right_sidebar::ACTIVITY_BAR_WIDTH + 6.) / 16.
                     } else {
@@ -1044,7 +1094,7 @@ impl Render for Workspace {
                 Some(
                     div()
                         .absolute()
-                        .top(rems(TITLE_BAR_HEIGHT / 16.))
+                        .top(rems(title_bar_top / 16.))
                         .left(rems(if left_rail {
                             (right_sidebar::ACTIVITY_BAR_WIDTH + 6.) / 16.
                         } else {
@@ -1065,7 +1115,7 @@ impl Render for Workspace {
                 root.child(
                     div()
                         .absolute()
-                        .top(rems(TITLE_BAR_HEIGHT / 16.))
+                        .top(rems(chrome_top / 16.))
                         .bottom(rems(6. / 16.))
                         .left(rems(6. / 16.))
                         .w(rems(right_sidebar::ACTIVITY_BAR_WIDTH / 16.))
@@ -1076,7 +1126,7 @@ impl Render for Workspace {
                 root.child(
                     div()
                         .absolute()
-                        .top(rems(TITLE_BAR_HEIGHT / 16.))
+                        .top(rems(chrome_top / 16.))
                         .bottom(rems(6. / 16.))
                         .right(rems(6. / 16.))
                         .w(rems(right_sidebar::ACTIVITY_BAR_WIDTH / 16.))
@@ -1140,7 +1190,9 @@ pub(super) mod tests {
         point, px, size,
     };
 
-    use super::super::{Space, Tab, TabState, Workspace, tab_panel::tests::with_workspace};
+    use super::super::{
+        Space, Tab, TabLayout, TabState, Workspace, tab_panel::tests::with_workspace,
+    };
     use crate::features::remote;
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
@@ -1368,6 +1420,58 @@ pub(super) mod tests {
             &mut cx,
         );
         assert_eq!(cx.debug_bounds("title-bar-actions"), Some(before));
+    }
+
+    /// With vertical tabs the navigator already lists every workspace, so the
+    /// title bar drops its workspace chip; horizontal tabs keep it.
+    #[gpui_kit::test]
+    fn vertical_tabs_leave_the_workspace_chip_to_the_navigator(cx: &mut TestAppContext) {
+        let space = Space::new("Chip".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        assert!(shown_whole("workspace-chip", &mut cx).is_some());
+
+        workspace.update(&mut cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+        draw(&mut cx);
+        assert!(cx.debug_bounds("workspace-chip").is_none());
+        assert!(shown_whole("title-bar-actions", &mut cx).is_some());
+
+        workspace.update(&mut cx, |ws, cx| {
+            ws.set_tab_layout(TabLayout::Horizontal, cx)
+        });
+        draw(&mut cx);
+        assert!(shown_whole("workspace-chip", &mut cx).is_some());
+    }
+
+    /// Hiding the title bar gives its height to the panes and is saved with
+    /// the layout; toggling again brings the bar back.
+    #[gpui_kit::test]
+    fn toggling_the_title_bar_gives_its_room_to_the_panes(cx: &mut TestAppContext) {
+        let space = Space::new("Bar".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let pane_height = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| workspace.read(cx).pane_area(window).1)
+        };
+        let shown = pane_height(&mut cx);
+        assert!(shown_whole("title-bar-actions", &mut cx).is_some());
+
+        workspace.update(&mut cx, |ws, cx| ws.toggle_title_bar(cx));
+        draw(&mut cx);
+        assert!(cx.debug_bounds("title-bar-actions").is_none());
+        assert!(cx.debug_bounds("workspace-chip").is_none());
+        // The 36 px bar gives way to a 6 px gap above the panes.
+        assert_eq!(pane_height(&mut cx) - shown, 30.);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.layout_profiles.current().title_bar_hidden);
+            assert!(ws.presentation_snapshot(cx).current().title_bar_hidden);
+        });
+
+        workspace.update(&mut cx, |ws, cx| ws.toggle_title_bar(cx));
+        draw(&mut cx);
+        assert!(shown_whole("title-bar-actions", &mut cx).is_some());
+        assert_eq!(pane_height(&mut cx), shown);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(!ws.layout_profiles.current().title_bar_hidden)
+        });
     }
 
     #[test]

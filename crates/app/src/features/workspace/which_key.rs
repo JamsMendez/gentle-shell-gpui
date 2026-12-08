@@ -99,10 +99,12 @@ impl Workspace {
 /// The floating panel over the window's bottom edge, below the title bar so
 /// its controls stay reachable. Entries wrap into the columns the width
 /// allows, and scroll when the window is too short.
-pub(super) fn panel(hint: &WhichKey, cx: &App) -> Div {
+/// `top` is where the window's chrome ends at 100% (the title bar, or the
+/// body row's edge gap while the bar is hidden).
+pub(super) fn panel(hint: &WhichKey, top: f32, cx: &App) -> Div {
     div()
         .absolute()
-        .top(rems((render::TITLE_BAR_HEIGHT + responsive::ROW_GAP) / 16.))
+        .top(rems((top + responsive::ROW_GAP) / 16.))
         .bottom(rems(20. / 16.))
         .left_0()
         .right_0()
@@ -270,10 +272,11 @@ mod tests {
         struct Probe(super::WhichKey);
         impl Render for Probe {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                div()
-                    .relative()
-                    .size_full()
-                    .child(super::panel(&self.0, cx))
+                div().relative().size_full().child(super::panel(
+                    &self.0,
+                    super::render::TITLE_BAR_HEIGHT,
+                    cx,
+                ))
             }
         }
 

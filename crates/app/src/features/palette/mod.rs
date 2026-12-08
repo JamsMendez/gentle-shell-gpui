@@ -90,6 +90,8 @@ pub enum PaletteAction {
     ToggleSidebar,
     /// Compact the vertical tab sidebar to its icon rail, or expand it.
     ToggleCompactSidebar,
+    /// Hide the title bar so the panes take its room, or bring it back.
+    ToggleTitleBar,
     /// Move through the tab sidebar from the keyboard.
     BrowseTabs,
     OpenFiles,

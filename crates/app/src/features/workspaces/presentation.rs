@@ -142,6 +142,10 @@ pub struct LayoutProfile {
     pub title_utilities: bool,
     #[serde(default)]
     pub original_controls: bool,
+    /// The title bar is hidden and its room goes to the panes; only a
+    /// command (or its shortcut) brings it back.
+    #[serde(default)]
+    pub title_bar_hidden: bool,
     pub tab_layout: TabLayout,
     /// Legacy name: expanded (true) vs compact (false) vertical navigator.
     pub workspace_visible: bool,
@@ -173,6 +177,7 @@ impl LayoutProfile {
             tabs_visible: true,
             title_utilities: true,
             original_controls: !expanded,
+            title_bar_hidden: false,
             tab_layout: if expanded {
                 TabLayout::Vertical
             } else {

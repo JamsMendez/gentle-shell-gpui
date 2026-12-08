@@ -112,6 +112,7 @@ actions!(
         FocusPrevPane,
         ToggleSidebar,
         ToggleCompactSidebar,
+        ToggleTitleBar,
         BrowseTabs,
         OpenProviders,
         OpenSessions,
