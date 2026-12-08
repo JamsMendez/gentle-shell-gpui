@@ -1458,8 +1458,11 @@ pub(super) mod tests {
         draw(&mut cx);
         assert!(cx.debug_bounds("title-bar-actions").is_none());
         assert!(cx.debug_bounds("workspace-chip").is_none());
-        // The 36 px bar gives way to a 6 px gap above the panes.
-        assert_eq!(pane_height(&mut cx) - shown, 30.);
+        // The 36 px bar gives way to a 6 px gap above the panes (px at 100 %:
+        // the window may run at another interface size).
+        let scale = cx.update(|window, _| f32::from(window.rem_size()) / 16.);
+        let gained = (pane_height(&mut cx) - shown) / scale;
+        assert!((gained - 30.).abs() < 0.01, "gained {gained} px at 100 %");
         workspace.read_with(&cx, |ws, cx| {
             assert!(ws.layout_profiles.current().title_bar_hidden);
             assert!(ws.presentation_snapshot(cx).current().title_bar_hidden);
