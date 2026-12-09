@@ -799,7 +799,9 @@ impl Workspace {
             .items_center()
             .gap_1()
             .py_2()
-            .rounded_xl()
+            .when(!crate::shared::edge_to_edge::on(cx), |rail| {
+                rail.rounded_xl()
+            })
             .bg(ui::panel())
             .border_1()
             .border_color(crate::shared::panel_borders::edge(cx))

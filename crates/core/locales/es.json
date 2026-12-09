@@ -181,6 +181,8 @@
   "settings.appearance.theme.panel_borders_summary_neutral": "Una línea fina y neutra, igual en todos los temas.",
   "settings.appearance.theme.panel_borders_summary_custom": "Una línea fina en el color que elijas.",
   "settings.appearance.theme.panel_border_color": "Color del borde de los paneles",
+  "settings.appearance.theme.edge_to_edge": "De borde a borde",
+  "settings.appearance.theme.edge_to_edge_hint": "Quita el espacio alrededor de los bordes de la ventana; los paneles llegan hasta ellos con esquinas rectas.",
   "settings.appearance.theme.oled": "OLED Black se queda en negro puro con cualquier transparencia, así una pantalla OLED mantiene esos píxeles apagados.",
   "settings.appearance.theme.scene_stopped": "La escena de este tema se detuvo",
   "settings.appearance.theme.library": "Biblioteca de temas",

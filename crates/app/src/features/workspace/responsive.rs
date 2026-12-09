@@ -9,7 +9,14 @@ use super::right_sidebar::ACTIVITY_BAR_WIDTH;
 use gentle_core::workspaces::SIDEBAR_MIN_WIDTH;
 
 pub(super) const ROW_GAP: f32 = 6.;
+/// The row's left and right padding when the panels don't run edge to edge.
+#[cfg(test)]
 pub(super) const ROW_PADDING: f32 = 2. * ROW_GAP;
+
+/// The row's padding on each side: none when the panels run edge to edge.
+pub(super) fn row_edge(edge_to_edge: bool) -> f32 {
+    if edge_to_edge { 0. } else { ROW_GAP }
+}
 /// A useful conversation/editor width, where the window can provide it.
 pub(super) const WORK_AREA_MIN_WIDTH: f32 = 500.;
 
@@ -27,14 +34,15 @@ pub(super) struct Allocation {
 /// there is room again. Opening it on demand is a separate presentation policy.
 pub(super) fn allocate(
     window: f32,
+    edge: f32,
     rails: usize,
     tabs: (f32, f32),
     files: (f32, f32),
     compact: bool,
     other_docks: f32,
 ) -> Allocation {
-    let room = (window - ROW_PADDING - rails as f32 * (ACTIVITY_BAR_WIDTH + ROW_GAP) - other_docks)
-        .max(0.);
+    let room =
+        (window - 2. * edge - rails as f32 * (ACTIVITY_BAR_WIDTH + ROW_GAP) - other_docks).max(0.);
     let compact_tabs = tabs.0.min(COMPACT_SIDEBAR_WIDTH * tabs.1 / ROW_GAP) + tabs.1;
     let center = WORK_AREA_MIN_WIDTH.min((room - compact_tabs).max(0.));
     let budget = room - center;
@@ -112,6 +120,7 @@ pub(super) struct Coexistence {
 /// Neither ordering nor the resulting placements are persisted.
 pub(super) fn coexist(
     window: f32,
+    edge: f32,
     rails: usize,
     tabs: (f32, f32),
     files: (f32, f32),
@@ -120,7 +129,7 @@ pub(super) fn coexist(
 ) -> Coexistence {
     let compact_tabs = tabs.0.min(COMPACT_SIDEBAR_WIDTH * tabs.1 / ROW_GAP) + tabs.1;
     let mut remaining = (window
-        - ROW_PADDING
+        - 2. * edge
         - rails as f32 * (ACTIVITY_BAR_WIDTH + ROW_GAP)
         - WORK_AREA_MIN_WIDTH
         - compact_tabs)
@@ -191,6 +200,7 @@ pub(super) fn coexist(
     };
     let layout = allocate(
         window,
+        edge,
         rails,
         tabs,
         if right_docked { files } else { (0., 0.) },
@@ -210,7 +220,15 @@ mod tests {
     use super::*;
 
     fn layout(window: f32, rails: usize) -> Allocation {
-        allocate(window, rails, (480., ROW_GAP), (480., ROW_GAP), false, 0.)
+        allocate(
+            window,
+            ROW_GAP,
+            rails,
+            (480., ROW_GAP),
+            (480., ROW_GAP),
+            false,
+            0.,
+        )
     }
 
     fn occupied(a: Allocation) -> f32 {
@@ -243,9 +261,9 @@ mod tests {
 
     #[test]
     fn right_sidebar_alone_yields_before_the_chat() {
-        let a = allocate(900., 0, (0., 0.), (480., ROW_GAP), false, 0.);
+        let a = allocate(900., ROW_GAP, 0, (0., 0.), (480., ROW_GAP), false, 0.);
         assert_eq!(a.files, (382., ROW_GAP));
-        let narrow = allocate(700., 0, (0., 0.), (480., ROW_GAP), false, 0.);
+        let narrow = allocate(700., ROW_GAP, 0, (0., 0.), (480., ROW_GAP), false, 0.);
         assert_eq!(narrow.files, (0., 0.));
     }
 
@@ -276,11 +294,12 @@ mod tests {
 
     #[test]
     fn hidden_panels_and_manual_compact_are_respected() {
-        let a = allocate(1600., 0, (0., 0.), (260., ROW_GAP), false, 0.);
+        let a = allocate(1600., ROW_GAP, 0, (0., 0.), (260., ROW_GAP), false, 0.);
         assert_eq!(a.tabs, (0., 0.));
         assert_eq!(a.files, (260., ROW_GAP));
         let a = allocate(
             1600.,
+            ROW_GAP,
             1,
             (COMPACT_SIDEBAR_WIDTH, ROW_GAP),
             (0., 0.),
@@ -292,9 +311,52 @@ mod tests {
     }
 
     #[test]
+    fn edge_to_edge_rows_give_the_outer_padding_to_the_panels() {
+        let padded = allocate(
+            1100.,
+            ROW_GAP,
+            2,
+            (480., ROW_GAP),
+            (480., ROW_GAP),
+            false,
+            0.,
+        );
+        let flush = allocate(1100., 0., 2, (480., ROW_GAP), (480., ROW_GAP), false, 0.);
+        assert!((occupied(flush) - occupied(padded) - ROW_PADDING).abs() < 0.01);
+        let requests = competing_requests(Auxiliary::Browser);
+        let padded = coexist(
+            1000.,
+            ROW_GAP,
+            2,
+            (260., ROW_GAP),
+            (260., ROW_GAP),
+            false,
+            requests,
+        );
+        let flush = coexist(
+            1000.,
+            0.,
+            2,
+            (260., ROW_GAP),
+            (260., ROW_GAP),
+            false,
+            requests,
+        );
+        assert!(flush.browser_width > padded.browser_width);
+    }
+
+    #[test]
     fn rails_and_other_docks_reduce_the_shared_budget() {
         let without = layout(1200., 0);
-        let with = allocate(1200., 2, (480., ROW_GAP), (480., ROW_GAP), false, 326.);
+        let with = allocate(
+            1200.,
+            ROW_GAP,
+            2,
+            (480., ROW_GAP),
+            (480., ROW_GAP),
+            false,
+            326.,
+        );
         assert!(occupied(with) < occupied(without));
     }
 
@@ -335,6 +397,7 @@ mod tests {
         let files = (260., ROW_GAP);
         let a = coexist(
             1000.,
+            ROW_GAP,
             1,
             tabs,
             files,
@@ -346,6 +409,7 @@ mod tests {
         assert!(!a.devices_docked);
         let b = coexist(
             1000.,
+            ROW_GAP,
             1,
             tabs,
             files,
@@ -356,6 +420,7 @@ mod tests {
         assert_eq!(b.browser_width, 0.);
         let c = coexist(
             1050.,
+            ROW_GAP,
             1,
             tabs,
             files,
@@ -371,6 +436,7 @@ mod tests {
         for newest in [Auxiliary::Right, Auxiliary::Browser, Auxiliary::Devices] {
             let a = coexist(
                 700.,
+                ROW_GAP,
                 1,
                 (COMPACT_SIDEBAR_WIDTH, ROW_GAP),
                 (260., ROW_GAP),
@@ -389,6 +455,7 @@ mod tests {
     fn newest_overlay_does_not_leave_an_older_dock_underneath() {
         let a = coexist(
             950.,
+            ROW_GAP,
             1,
             (COMPACT_SIDEBAR_WIDTH, ROW_GAP),
             (260., ROW_GAP),
@@ -409,6 +476,7 @@ mod tests {
             .map(|at| at + std::time::Duration::from_secs(1));
         let a = coexist(
             700.,
+            ROW_GAP,
             1,
             (COMPACT_SIDEBAR_WIDTH, ROW_GAP),
             (260., ROW_GAP),
@@ -423,7 +491,15 @@ mod tests {
     #[test]
     fn expanding_the_window_restores_all_requested_docks() {
         let requests = competing_requests(Auxiliary::Devices);
-        let a = coexist(2400., 2, (260., ROW_GAP), (260., ROW_GAP), false, requests);
+        let a = coexist(
+            2400.,
+            ROW_GAP,
+            2,
+            (260., ROW_GAP),
+            (260., ROW_GAP),
+            false,
+            requests,
+        );
         assert_eq!(a.overlay, None);
         assert_eq!(a.layout.tabs.0, 260.);
         assert_eq!(a.layout.files.0, 260.);
@@ -437,6 +513,7 @@ mod tests {
             for newest in [Auxiliary::Right, Auxiliary::Browser, Auxiliary::Devices] {
                 let a = coexist(
                     width as f32,
+                    ROW_GAP,
                     2,
                     (260., ROW_GAP),
                     (260., ROW_GAP),
@@ -465,6 +542,7 @@ mod tests {
             for fraction in [0., 0.25, 0.5, 1.] {
                 let a = allocate(
                     width,
+                    ROW_GAP,
                     2,
                     (480. * fraction, ROW_GAP * fraction),
                     (480. * fraction, ROW_GAP * fraction),

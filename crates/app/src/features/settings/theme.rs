@@ -613,6 +613,18 @@ impl SettingsView {
         .when(Grid::QUAD.columns(self.preview_fit()).is_none(), |d| {
             d.child(widen_note(cx))
         })
+        .child(setting(
+            language::text(cx, "settings.appearance.theme.edge_to_edge"),
+            Some(language::text(cx, "settings.appearance.theme.edge_to_edge_hint").into()),
+            switch(
+                "edge-to-edge",
+                crate::shared::edge_to_edge::on(cx),
+                cx.listener(|_, on: &bool, _, cx| {
+                    crate::shared::edge_to_edge::set(*on, cx);
+                    cx.notify();
+                }),
+            ),
+        ))
         .when(active.oled, |d| {
             d.child(div().pt_2().child(note(
                 Tone::Info,

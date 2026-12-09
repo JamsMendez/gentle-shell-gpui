@@ -140,6 +140,7 @@ pub fn run(
         crate::features::remote::init(cx);
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
+        crate::shared::edge_to_edge::init(cx);
         crate::features::genui::mode::init(cx);
         crate::features::session::input_style::init(cx);
         crate::features::session::chat_width::init(cx);

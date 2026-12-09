@@ -81,6 +81,7 @@ impl Workspace {
         };
         responsive::coexist(
             window,
+            responsive::row_edge(crate::shared::edge_to_edge::on(cx)),
             rails,
             self.visible_sidebar_geometry(Side::Tabs, window, now),
             self.visible_sidebar_geometry(Side::Files, window, now),

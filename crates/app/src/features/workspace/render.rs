@@ -9,20 +9,25 @@ pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
 
 /// Paint and clip the content inside the width allocated by the row; `edge`
 /// is the panel border's color ([`crate::shared::panel_borders::edge`]).
-fn sidebar_surface(side: Side, edge: Hsla, content: impl IntoElement) -> Div {
-    div()
+/// Square corners when the panels run edge to edge.
+fn sidebar_surface(side: Side, edge: Hsla, square: bool, content: impl IntoElement) -> Div {
+    let surface = div()
         .size_full()
         .min_w_0()
         .debug_selector(|| match side {
             Side::Tabs => "tabs-slide-surface".into(),
             Side::Files => "files-slide-surface".into(),
         })
-        .rounded_xl()
         .bg(ui::panel())
         .border_1()
         .border_color(edge)
         .overflow_hidden()
-        .child(content)
+        .child(content);
+    if square {
+        surface
+    } else {
+        surface.rounded_xl()
+    }
 }
 
 fn drag_saved_width(
@@ -288,10 +293,12 @@ impl Render for Workspace {
         });
         self.files_sidebar_motion.suspended =
             self.sidebar_visible && files_width == 0. && !right_overlay;
+        let edge_to_edge = crate::shared::edge_to_edge::on(cx);
+        let row_edge = responsive::row_edge(edge_to_edge);
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
         let floating_left =
-            responsive::ROW_GAP + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
-        let floating_right = responsive::ROW_GAP + if right_rail { rail_width } else { 0. };
+            row_edge + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
+        let floating_right = row_edge + if right_rail { rail_width } else { 0. };
         let floating_width = (window_px_at_100 - floating_left - floating_right).max(0.);
         self.apply_responsive_docks(
             plan,
@@ -821,8 +828,9 @@ impl Render for Workspace {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .px_1p5()
-                    .pb_1p5()
+                    // Edge to edge drops the space round the window's contour;
+                    // the gap between panels stays.
+                    .when(!edge_to_edge, |row| row.px_1p5().pb_1p5())
                     .gap_1p5()
                     .on_drag_move(cx.listener(
                         |this, event: &DragMoveEvent<SidebarDrag>, window, cx| {
@@ -863,6 +871,7 @@ impl Render for Workspace {
                                 .child(sidebar_surface(
                                     Side::Tabs,
                                     crate::shared::panel_borders::edge(cx),
+                                    edge_to_edge,
                                     self.render_tab_sidebar(geometry.compact, cx),
                                 ))
                                 .when(
@@ -905,6 +914,7 @@ impl Render for Workspace {
                                 .child(sidebar_surface(
                                     Side::Files,
                                     crate::shared::panel_borders::edge(cx),
+                                    edge_to_edge,
                                     view.cached(StyleRefinement::default().size_full()),
                                 ))
                                 .when(
@@ -967,6 +977,8 @@ impl Render for Workspace {
                         .child(sidebar_surface(
                             Side::Files,
                             crate::shared::panel_borders::edge(cx),
+                            // A floating card keeps its rounded corners.
+                            false,
                             v_flex()
                                 .size_full()
                                 .child(

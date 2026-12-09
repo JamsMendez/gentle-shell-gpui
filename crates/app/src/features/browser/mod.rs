@@ -1620,7 +1620,9 @@ impl Render for BrowserPanel {
                 .on_action(cx.listener(Self::on_restore))
                 .on_action(zoom)
                 .size_full()
-                .rounded_xl()
+                .when(!crate::shared::edge_to_edge::on(cx), |panel| {
+                    panel.rounded_xl()
+                })
                 .bg(ui::panel())
                 .when(self.pane.is_none(), |panel| {
                     panel

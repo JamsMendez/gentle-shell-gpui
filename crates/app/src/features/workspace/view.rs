@@ -881,7 +881,9 @@ impl Workspace {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .rounded_xl()
+            .when(!crate::shared::edge_to_edge::on(cx), |pane| {
+                pane.rounded_xl()
+            })
             .bg(ui::panel())
             // The edge Panel borders chose (neutral by default, clear when
             // Off); a split's focused pane shows the petal instead. The width
