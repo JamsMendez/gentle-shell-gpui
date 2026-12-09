@@ -30,20 +30,25 @@ impl Workspace {
 
 /// Paint and clip the content inside the width allocated by the row; `edge`
 /// is the panel border's color ([`crate::shared::panel_borders::edge`]).
-fn sidebar_surface(side: Side, edge: Hsla, content: impl IntoElement) -> Div {
-    div()
+/// Square corners when the panels run edge to edge.
+fn sidebar_surface(side: Side, edge: Hsla, square: bool, content: impl IntoElement) -> Div {
+    let surface = div()
         .size_full()
         .min_w_0()
         .debug_selector(|| match side {
             Side::Tabs => "tabs-slide-surface".into(),
             Side::Files => "files-slide-surface".into(),
         })
-        .rounded_xl()
         .bg(ui::panel())
         .border_1()
         .border_color(edge)
         .overflow_hidden()
-        .child(content)
+        .child(content);
+    if square {
+        surface
+    } else {
+        surface.rounded_xl()
+    }
 }
 
 fn drag_saved_width(
@@ -262,6 +267,7 @@ impl Render for Workspace {
             tab.state.set_focused(inside);
         }
         self.sync_sidebar_cwd(cx);
+        self.sync_docked(window, cx);
         let has_files_sidebar = self.sidebar.is_some();
         let has_right_panel = self.right_sidebar_view().is_some();
         let profile = self.layout_profiles.current();
@@ -312,10 +318,12 @@ impl Render for Workspace {
         });
         self.files_sidebar_motion.suspended =
             self.sidebar_visible && files_width == 0. && !right_overlay;
+        let edge_to_edge = crate::shared::edge_to_edge::on(cx);
+        let row_edge = responsive::row_edge(edge_to_edge);
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
         let floating_left =
-            responsive::ROW_GAP + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
-        let floating_right = responsive::ROW_GAP + if right_rail { rail_width } else { 0. };
+            row_edge + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
+        let floating_right = row_edge + if right_rail { rail_width } else { 0. };
         let floating_width = (window_px_at_100 - floating_left - floating_right).max(0.);
         self.apply_responsive_docks(
             plan,
@@ -444,8 +452,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_show_in_pane))
             .on_action(cx.listener(Self::on_close_viewer))
             .on_action(cx.listener(Self::on_open_commit_diff))
+            .on_action(cx.listener(Self::on_open_machine_diff))
+            .on_action(cx.listener(Self::on_open_machine_file))
             .on_action(cx.listener(Self::on_ask_agent))
             .on_action(cx.listener(Self::on_open_terminal_at))
+            .on_action(cx.listener(Self::on_open_machine_terminal))
             .on_action(cx.listener(Self::on_new_terminal_tab))
             .on_action(cx.listener(Self::on_new_canvas_tab))
             .on_action(cx.listener(Self::on_close_tab))
@@ -853,10 +864,11 @@ impl Render for Workspace {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .px_1p5()
-                    .pb_1p5()
+                    // Edge to edge drops the space round the window's contour;
+                    // the gap between panels stays.
+                    .when(!edge_to_edge, |row| row.px_1p5().pb_1p5())
                     // Without the bar the panes keep the window's edge gap.
-                    .when(title_bar_hidden, |row| row.pt_1p5())
+                    .when(title_bar_hidden && !edge_to_edge, |row| row.pt_1p5())
                     .gap_1p5()
                     .on_drag_move(cx.listener(
                         |this, event: &DragMoveEvent<SidebarDrag>, window, cx| {
@@ -897,6 +909,7 @@ impl Render for Workspace {
                                 .child(sidebar_surface(
                                     Side::Tabs,
                                     crate::shared::panel_borders::edge(cx),
+                                    edge_to_edge,
                                     self.render_tab_sidebar(geometry.compact, cx),
                                 ))
                                 .when(
@@ -939,6 +952,7 @@ impl Render for Workspace {
                                 .child(sidebar_surface(
                                     Side::Files,
                                     crate::shared::panel_borders::edge(cx),
+                                    edge_to_edge,
                                     view.cached(StyleRefinement::default().size_full()),
                                 ))
                                 .when(
@@ -1001,6 +1015,8 @@ impl Render for Workspace {
                         .child(sidebar_surface(
                             Side::Files,
                             crate::shared::panel_borders::edge(cx),
+                            // A floating card keeps its rounded corners.
+                            false,
                             v_flex()
                                 .size_full()
                                 .child(
@@ -1182,16 +1198,23 @@ impl Workspace {
 pub(super) mod tests {
     use super::drag_saved_width;
     use gentle_core::workspaces::{SidebarGesture, shown_sidebar_width};
-    use std::{cell::RefCell, net::Ipv4Addr, path::PathBuf, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        net::Ipv4Addr,
+        path::PathBuf,
+        rc::Rc,
+    };
 
     use gentle_core::remote_host::RemoteHost;
     use gpui_kit::{
-        Bounds, Entity, Pixels, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-        point, px, size,
+        AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+        Modifiers, MouseButton, ParentElement as _, Pixels, Render, Styled as _, TestAppContext,
+        VisualTestContext, Window, WindowBounds, WindowOptions, div, point, px, size,
     };
 
     use super::super::{
-        Space, Tab, TabLayout, TabState, Workspace, tab_panel::tests::with_workspace,
+        Category, OpenWorkspaces, Overlay, Space, Tab, TabLayout, TabState, Workspace,
+        tab_panel::tests::with_workspace,
     };
     use crate::features::remote;
     use crate::features::workspaces::{SavedPane, SavedTab};
@@ -1521,5 +1544,117 @@ pub(super) mod tests {
         }
         let action = gesture.update(300., 800., true, true);
         assert_eq!(drag_saved_width(action, 300., 800., saved), Some(300.));
+    }
+
+    /// A root around the workspace that counts left mouse-downs bubbling
+    /// past it. TitleBar's window-drag handler sits on that path (it starts
+    /// a move on the next mouse-move), so a down reaching this probe also
+    /// reached the bar: the HTCAPTION drag the title-bar + must not trigger.
+    struct DragProbe {
+        workspace: Entity<Workspace>,
+        downs: Rc<Cell<usize>>,
+    }
+
+    impl Render for DragProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let downs = self.downs.clone();
+            div()
+                .id("drag-probe")
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    downs.set(downs.get() + 1);
+                })
+                .child(self.workspace.clone())
+        }
+    }
+
+    /// An empty vertical-tabs workspace under [`DragProbe`], its root focus
+    /// holding the keyboard as a real empty workspace does.
+    fn probed_vertical_workspace(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Rc<Cell<usize>>, VisualTestContext) {
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(
+            cx,
+            vec![Space::new("A".into(), std::env::temp_dir())],
+            0,
+            move |_, _, cx| {
+                *found.borrow_mut() = Some(cx.entity());
+            },
+        );
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new("ctrl-alt-k", OpenWorkspaces, None)]);
+        });
+        let downs = Rc::new(Cell::new(0usize));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1000.), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        let (window, _) = cx
+            .update(|cx| {
+                let probe = DragProbe {
+                    workspace: workspace.clone(),
+                    downs: downs.clone(),
+                };
+                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        (workspace, downs, cx)
+    }
+
+    /// The ways to the Workspaces switcher keep working: the Ctrl+Alt+K
+    /// shortcut and the sidebar + next to WORKSPACES.
+    #[gpui_kit::test]
+    fn shortcut_and_sidebar_plus_still_open_the_workspaces_palette(cx: &mut TestAppContext) {
+        let (workspace, _downs, mut cx) = probed_vertical_workspace(cx);
+        let assert_workspaces = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                let Some((Overlay::Palette(view), _)) = &ws.overlay else {
+                    panic!("the palette opens on Workspaces");
+                };
+                assert_eq!(view.read(cx).category(), Category::Workspaces);
+            });
+        };
+        // Ctrl+Alt+K from the workspace's root focus (an empty workspace).
+        cx.simulate_keystrokes("ctrl-alt-k");
+        cx.run_until_parked();
+        assert_workspaces(&workspace, &mut cx);
+        // Close it, then the sidebar + next to WORKSPACES.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let at = cx
+            .debug_bounds("sidebar-new-workspace")
+            .expect("the sidebar + next to WORKSPACES")
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        assert_workspaces(&workspace, &mut cx);
     }
 }

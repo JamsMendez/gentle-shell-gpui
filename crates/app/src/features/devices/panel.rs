@@ -811,7 +811,9 @@ impl Render for DevicePanel {
                 .w(px(DOCK_WIDTH * self.slide_progress()))
                 .flex_none()
                 .h_full()
-                .rounded_xl()
+                .when(!crate::shared::edge_to_edge::on(cx), |dock| {
+                    dock.rounded_xl()
+                })
                 .bg(ui::panel())
                 .border_1()
                 .border_color(crate::shared::panel_borders::edge(cx))
