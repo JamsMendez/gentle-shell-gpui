@@ -273,7 +273,7 @@ impl SettingsPage {
                 "settings-nav-appearance-effects",
                 "settings.nav.appearance.effects",
                 "settings.nav.appearance.effects.description",
-                "transparency window opacity blur glass contrast readable readability accessibility scene motion decorations typing kisses hearts particles panel borders border outline edge lines oled",
+                "transparency window opacity blur glass contrast readable readability accessibility scene motion decorations typing kisses hearts particles panel borders border outline edge lines oled edge-to-edge flush margin padding spacing gap contour square corners borde margen espacio contorno esquinas",
             ),
             Self::AppearanceTerminal => (
                 C::Appearance,
@@ -754,6 +754,17 @@ mod tests {
         SettingsPage::ALL
             .into_iter()
             .find(|page| page.matches_query(query, &english()))
+    }
+
+    #[test]
+    fn searching_edge_to_edge_finds_the_visual_effects_page() {
+        for query in ["edge-to-edge", "borde a borde", "margen", "window padding"] {
+            assert_eq!(
+                first(query),
+                Some(SettingsPage::AppearanceEffects),
+                "{query}"
+            );
+        }
     }
 
     #[test]
