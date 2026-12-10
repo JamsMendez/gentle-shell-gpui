@@ -30,6 +30,8 @@ pub mod rays;
 pub mod scene_base;
 pub mod script_glyphs;
 pub mod stars;
+#[cfg(test)]
+mod test_compositor;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -170,9 +172,9 @@ mod tests {
                 RadialGradient::HotHalo | RadialGradient::HotDisc => "hot",
             },
             Op::Stamp {
-                image: ImageId::HotDiscGlow { .. },
+                image: ImageId::CoreLight { .. },
                 ..
-            } => "hot",
+            } => "core",
             Op::Polygons { .. } => "glyphs",
             Op::Stamp {
                 image: ImageId::MiniNebula { .. },
@@ -201,9 +203,8 @@ mod tests {
                 "hexadecagon",
                 "lines",
                 "bloom",
-                "hot",
                 "glare",
-                "hot"
+                "core"
             ]
         );
         assert_eq!((frame.width, frame.height), (240.0, 240.0));
@@ -270,6 +271,97 @@ mod tests {
         let _ = scene.frame(0.0, 420.0, 240.0);
         let again = scene.glyph_rings(240.0);
         assert_eq!(*again, *first);
+    }
+
+    /// The mean colour (`0..=255`) the frame paints over black on a circle
+    /// of `radius` pixels around the centre.
+    fn ring_mean(
+        compositor: &mut test_compositor::Compositor,
+        frame: &Frame,
+        radius: f32,
+    ) -> [f64; 3] {
+        let angles = 360;
+        let (cx, cy) = (frame.width / 2.0, frame.height / 2.0);
+        let mut sum = [0.0; 3];
+        for i in 0..angles {
+            let a = i as f32 / angles as f32 * std::f32::consts::TAU + 0.05;
+            let rgb = compositor.at(&frame.ops, cx + radius * a.cos(), cy + radius * a.sin());
+            for c in 0..3 {
+                sum[c] += rgb[c] * 255.0 / f64::from(angles);
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn on_black_the_core_is_white_hot_and_fades_out() {
+        let frame = Scene::new().frame(6000.0, 288.0, 288.0);
+        let mut compositor = test_compositor::Compositor::default();
+        // The JS mini at 288 px on black: the mean colour of 2 px rings
+        // around these radii (`ref-288.png`, 4 px bands), and how close the
+        // native light comes. Past the white-hot core the native light stays
+        // dimmer: the rays under the core light show only through what its
+        // alpha leaves (see `CORE_LIGHT_BENEATH_TRUST`).
+        for (radius, js, tolerance) in [
+            (2.0, [255.0, 255.0, 255.0], 20.0),
+            (6.0, [255.0, 255.0, 255.0], 20.0),
+            (10.0, [255.0, 255.0, 220.0], 20.0),
+            (14.0, [253.0, 244.0, 135.0], 20.0),
+            (18.0, [242.0, 214.0, 93.0], 20.0),
+            (25.0, [219.0, 178.0, 77.0], 35.0),
+        ] {
+            let native = ring_mean(&mut compositor, &frame, radius);
+            for c in 0..3 {
+                assert!(
+                    (native[c] - js[c]).abs() <= tolerance,
+                    "{radius} px: {native:?} != {js:?}"
+                );
+            }
+        }
+        let mut last = f64::INFINITY;
+        for radius in (0..=40).step_by(2) {
+            let [r, g, b] = ring_mean(&mut compositor, &frame, radius as f32);
+            let light = r + g + b;
+            assert!(light <= last + 3.0, "{radius} px: {light} > {last}");
+            last = light;
+        }
+    }
+
+    /// The distinct images the core's light stamps at 288 px for frames
+    /// every `step_ms` from `from_ms` to `to_ms`.
+    fn core_light_ids(from_ms: f64, to_ms: f64, step_ms: f64) -> Vec<ImageId> {
+        let scene = Scene::new();
+        let mut ids = Vec::new();
+        let mut ms = from_ms;
+        while ms <= to_ms {
+            for op in scene.frame(ms, 288.0, 288.0).ops {
+                if let Op::Stamp {
+                    image: image @ ImageId::CoreLight { .. },
+                    ..
+                } = op
+                    && !ids.contains(&image)
+                {
+                    ids.push(image);
+                }
+            }
+            ms += step_ms;
+        }
+        ids
+    }
+
+    #[test]
+    fn the_core_light_needs_few_images() {
+        let frame = 1000.0 / 30.0;
+        // One pulse: one image per pulse level (nine), at one or two size
+        // steps.
+        let pulse = core_light_ids(6000.0, 6850.0, frame);
+        let levels = usize::from(frame::WALLPAPER_PULSE_GLOW_LEVELS) + 1;
+        assert!(pulse.len() >= levels / 2, "{}", pulse.len());
+        assert!(pulse.len() <= 2 * levels, "{}", pulse.len());
+        // A whole animation cycle at one size: nine levels at three size
+        // steps at most (the core radius breathes by under two steps).
+        let cycle = core_light_ids(0.0, 30_000.0, 50.0);
+        assert!(cycle.len() <= 27, "{}", cycle.len());
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! positions, radii and stroke widths, and the mini edge fade
 //! ([`edge_fade`](super::edge_fade)) is already multiplied into every alpha.
 //! Colours are 8-bit RGB plus an `f32` alpha. JS `screen` / `lighter`
-//! compositing becomes plain alpha-over (see the feature's design table).
+//! compositing becomes plain alpha-over (see the feature's design table),
+//! except where layers are added at the CPU into one image
+//! ([`ImageId::CoreLight`]).
 
 use super::MINI_SCENE_ZOOM;
 use super::central_core::RadialImage;
@@ -84,9 +86,12 @@ pub enum ImageId {
     /// stroke) at pulse `level / WALLPAPER_PULSE_GLOW_LEVELS`; geometry from
     /// [`hexadecagon_glow_bake`](super::hexadecagon::hexadecagon_glow_bake).
     HexadecagonGlow { level: u8, blur_step: i16 },
-    /// The hot disc's glow (its `shadowBlur`, without the disc); geometry
-    /// from [`hot_disc_glow_bake`](super::central_core::hot_disc_glow_bake).
-    HotDiscGlow { blur_step: i16 },
+    /// The central core's added light (inner bloom, hot halo, hot disc and
+    /// its `shadowBlur`, summed as the JS `lighter` does) at pulse
+    /// `level / WALLPAPER_PULSE_GLOW_LEVELS`; geometry from
+    /// [`core_light_bake`](super::central_core::core_light_bake). Per size,
+    /// at most 27 ids: nine levels times three size steps.
+    CoreLight { level: u8, size_step: i16 },
     /// The five glyph-ring delimiters' glow (their `shadowBlur`, without the
     /// circles), with the edge fade folded in; geometry from
     /// [`glyph_ring_delimiter_glow_bake`](super::glyph_rings::glyph_ring_delimiter_glow_bake).
@@ -476,7 +481,10 @@ mod tests {
     #[test]
     fn stamps_keep_their_pixel_size() {
         let mut builder = FrameBuilder::new(320.0, 200.0);
-        let image = ImageId::HotDiscGlow { blur_step: 3 };
+        let image = ImageId::CoreLight {
+            level: 0,
+            size_step: 8,
+        };
         builder.stamp(image, (160.0, 100.0), 40.0, 0.85);
         let frame = builder.finish();
         assert_eq!(

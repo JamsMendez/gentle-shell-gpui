@@ -3,8 +3,9 @@
 //! the base disc are sampled from their alpha profiles; canvas
 //! `shadowBlur` glows are the shape's anti-aliased coverage blurred with a
 //! Gaussian of sigma `blur / 2` (three box passes per axis) and tinted; the
-//! nebula comes from [`nebula::render`]. Each image is baked once and
-//! cached by the app.
+//! core light adds several such layers up as the JS `lighter` does
+//! ([`add_light`]); the nebula comes from [`nebula::render`]. Each image is
+//! baked once and cached by the app.
 //!
 //! Sizes: radial images are [`RADIAL_BAKE_SIDE`] square and glows at most
 //! [`GLOW_BAKE_MAX_SIDE`] (their bake-pixel size when smaller). The mini's
@@ -14,7 +15,10 @@
 
 use std::f64::consts::PI;
 
-use super::central_core::{CENTRAL_CORE_HOT_STOPS, gradient_alpha, hot_disc_glow_bake};
+use super::central_core::{
+    CENTRAL_CORE_HOT_STOPS, CORE_LIGHT_BENEATH_TRUST, CoreLightBake, RadialGradient,
+    core_light_bake, gradient_alpha,
+};
 use super::edge_fade::edge_fade_profile;
 use super::frame::{ImageId, Rgb};
 use super::glyph_rings::glyph_ring_delimiter_glow_bake;
@@ -99,11 +103,8 @@ pub fn bake(image: &ImageId) -> Bitmap {
                 grid.stroke_coverage(distance, spec.line_width)
             })
         }
-        ImageId::HotDiscGlow { blur_step } => {
-            let spec = hot_disc_glow_bake(blur_step);
-            shadow_bake(spec.half_size, spec.blur, spec.color, |_, x, y| {
-                gradient_alpha(&CENTRAL_CORE_HOT_STOPS, length(x, y) / spec.disc_radius)
-            })
+        ImageId::CoreLight { level, size_step } => {
+            core_light_image(&core_light_bake(level, size_step))
         }
         ImageId::GlyphRingDelimiterGlow {
             blur_step,
@@ -133,6 +134,117 @@ pub fn bake(image: &ImageId) -> Bitmap {
         ImageId::MiniNebula { step, side_px } => {
             nebula::render(nebula::step_ms(step), u32::from(side_px))
         }
+    }
+}
+
+/// Layers added as the JS `lighter` does, as one straight-alpha pixel that
+/// paints their light with plain alpha-over. Over black (`beneath` zero) it
+/// paints the clamped sum of the premultiplied layers, at the alpha the
+/// layers need: their joint coverage (`1 - product(1 - a)`), or the sum's
+/// brightest channel where that is more, so no channel needs more than 255.
+///
+/// `beneath` (`0..=1` RGB) estimates the light the pixel covers: the pixel
+/// adds back what its alpha hides of it, aiming at `min(1, beneath + sum)`.
+/// Reaching that exactly can take more alpha, which leaves less of the real
+/// light beneath showing; `trust` (`0..=1`) is how far the alpha goes from
+/// what the layers need towards that. A transparent pixel keeps `fallback`.
+pub fn add_light(layers: &[(Rgb, f64)], beneath: [f64; 3], trust: f64, fallback: Rgb) -> [u8; 4] {
+    let mut sum = [0.0_f64; 3];
+    let mut clear = 1.0;
+    for &(color, alpha) in layers {
+        let alpha = alpha.clamp(0.0, 1.0);
+        for (total, channel) in sum.iter_mut().zip([color.r, color.g, color.b]) {
+            *total += f64::from(channel) / 255.0 * alpha;
+        }
+        clear *= 1.0 - alpha;
+    }
+    let beneath = beneath.map(|channel| channel.clamp(0.0, 1.0));
+    let target: [f64; 3] = std::array::from_fn(|c| (beneath[c] + sum[c]).min(1.0));
+    let own = (1.0 - clear).max(sum.iter().copied().fold(0.0, f64::max).min(1.0));
+    // `color + (1 - alpha) * beneath = target` with `color <= alpha`.
+    let exact = (0..3)
+        .filter(|&c| beneath[c] < 1.0)
+        .map(|c| (target[c] - beneath[c]) / (1.0 - beneath[c]))
+        .fold(own, f64::max);
+    let alpha = ((own + (exact - own) * trust.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round();
+    if alpha <= 0.0 {
+        return [fallback.r, fallback.g, fallback.b, 0];
+    }
+    let a = alpha / 255.0;
+    let [r, g, b] = std::array::from_fn(|c| {
+        let color = (target[c] - (1.0 - a) * beneath[c]).clamp(0.0, a);
+        (color / a * 255.0).round().min(255.0) as u8
+    });
+    [r, g, b, alpha as u8]
+}
+
+/// [`ImageId::CoreLight`]: every layer of [`CoreLightBake::layers_at`]
+/// added ([`add_light`]) with the light beneath. The image is round, so it
+/// is worked out every quarter bitmap pixel along one radius, then drawn
+/// round; the hot disc's shadow comes from the disc blurred on a grid of
+/// half the side, which a blur this wide does not miss.
+fn core_light_image(spec: &CoreLightBake) -> Bitmap {
+    let side = (2.0 * spec.half_size)
+        .ceil()
+        .clamp(1.0, f64::from(GLOW_BAKE_MAX_SIDE)) as u32;
+    let grid = Grid::new(side, spec.half_size);
+
+    let shadow_side = side.div_ceil(2);
+    let shadow_grid = Grid::new(shadow_side, spec.half_size);
+    let m = shadow_side as usize;
+    let mut shadow = vec![0.0_f32; m * m];
+    for y in 0..shadow_side {
+        for x in 0..shadow_side {
+            let (bx, by) = shadow_grid.centre_of(x, y);
+            let alpha = gradient_alpha(&CENTRAL_CORE_HOT_STOPS, length(bx, by) / spec.disc_radius);
+            shadow[y as usize * m + x as usize] = alpha as f32;
+        }
+    }
+    gaussian_blur(&mut shadow, m, spec.blur / 2.0 * shadow_grid.scale);
+    // Along the rows through the centre, linearly between pixel centres.
+    let shadow_at = |distance: f64| -> f64 {
+        let half = f64::from(shadow_side) / 2.0;
+        let at =
+            (half + distance * shadow_grid.scale - 0.5).clamp(0.0, f64::from(shadow_side) - 1.0);
+        let i = (at.floor() as usize).min(m.saturating_sub(2));
+        let f = (at - i as f64).clamp(0.0, 1.0);
+        let rows = [m.saturating_sub(1) / 2, m / 2];
+        rows.iter()
+            .map(|row| {
+                let line = &shadow[row * m..(row + 1) * m];
+                let next = line.get(i + 1).copied().unwrap_or(line[i]);
+                f64::from(line[i]) * (1.0 - f) + f64::from(next) * f
+            })
+            .sum::<f64>()
+            / 2.0
+    };
+
+    let fallback = RadialGradient::BloomInner.color();
+    let step = 0.25 / grid.scale;
+    let reach = f64::from(side) / grid.scale * std::f64::consts::FRAC_1_SQRT_2;
+    let profile: Vec<[u8; 4]> = (0..=(reach / step).ceil() as usize + 1)
+        .map(|i| {
+            let distance = i as f64 * step;
+            add_light(
+                &spec.layers_at(distance, shadow_at(distance)),
+                spec.light_beneath(distance),
+                CORE_LIGHT_BENEATH_TRUST,
+                fallback,
+            )
+        })
+        .collect();
+    let mut rgba = Vec::with_capacity(4 * side as usize * side as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let (bx, by) = grid.centre_of(x, y);
+            let i = ((length(bx, by) / step).round() as usize).min(profile.len() - 1);
+            rgba.extend_from_slice(&profile[i]);
+        }
+    }
+    Bitmap {
+        width: side,
+        height: side,
+        rgba,
     }
 }
 
@@ -309,7 +421,8 @@ fn distance_sq_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 mod tests {
     use super::*;
     use crate::raphael::central_core::{
-        CENTRAL_CORE_DISC_GLOW_COLOR, RadialGradient, RadialImage, hot_disc_glow_bake,
+        CENTRAL_CORE_BLOOM_INNER_STOPS, CENTRAL_CORE_DISC_GLOW_ALPHA, CENTRAL_CORE_DISC_GLOW_COLOR,
+        CORE_LIGHT_BENEATH_TRUST, RadialGradient, RadialImage, core_light_bake,
     };
     use crate::raphael::glyph_rings::{
         GLYPH_RING_DELIMITER_GLOW_COLOR, glyph_ring_delimiter_glow_bake,
@@ -459,23 +572,100 @@ mod tests {
     }
 
     #[test]
-    fn the_hot_disc_glow_is_the_blurred_disc() {
-        // The glow of a 240 px mini at the top of a pulse.
-        let blur_step = 49;
-        let bitmap = bake(&ImageId::HotDiscGlow { blur_step });
-        assert_square(&bitmap, GLOW_BAKE_MAX_SIDE);
-        check_shadow(&bitmap, CENTRAL_CORE_DISC_GLOW_COLOR, bitmap.width / 2);
-        check_peak(&bitmap, bitmap.width / 2);
-        // A small disc blurred wide: well under full alpha.
-        assert!(alpha(&bitmap, bitmap.width / 2, bitmap.height / 2) < 64);
-        let narrow = bake(&ImageId::HotDiscGlow { blur_step: -30 });
-        assert!(
-            alpha(&narrow, narrow.width / 2, narrow.height / 2)
-                > alpha(&bitmap, bitmap.width / 2, bitmap.height / 2)
+    fn added_light_keeps_its_colour_over_black() {
+        let white = Rgb::new(255, 255, 255);
+        let gold = Rgb::new(255, 150, 20);
+        let black = [0.0; 3];
+        // Two half-white layers add up to white, which alpha-over can only
+        // paint opaque.
+        assert_eq!(
+            add_light(&[(white, 0.5), (white, 0.5)], black, 1.0, gold),
+            [255; 4]
         );
-        // Small enough not to need the size cap.
-        let spec = hot_disc_glow_bake(-30);
-        assert_eq!(narrow.width, (2.0 * spec.half_size).ceil() as u32);
+        // One layer is itself.
+        assert_eq!(
+            add_light(&[(gold, 0.24)], black, 1.0, white),
+            [255, 150, 20, 61]
+        );
+        // Layers add up: red to 76.5, more than their joint coverage (0.28).
+        let [r, g, b, a] = add_light(&[(gold, 0.2), (gold, 0.1)], black, 1.0, white);
+        assert_eq!(a, 77);
+        let premultiplied = [r, g, b].map(|c| f64::from(c) * f64::from(a) / 255.0);
+        for (got, want) in premultiplied.into_iter().zip([76.5, 45.0, 6.0]) {
+            assert!((got - want).abs() <= 1.0, "{premultiplied:?}");
+        }
+        // Dim layers keep their joint coverage.
+        let [.., dim] = add_light(
+            &[(Rgb::new(20, 20, 20), 0.2), (gold, 0.1)],
+            black,
+            1.0,
+            white,
+        );
+        assert_eq!(dim, 71);
+        assert_eq!(
+            add_light(&[(gold, 0.0)], [1.0; 3], 1.0, white),
+            [255, 255, 255, 0]
+        );
+    }
+
+    #[test]
+    fn added_light_adds_to_what_it_covers() {
+        let white = Rgb::new(255, 255, 255);
+        let gold = Rgb::new(255, 150, 20);
+        let grey = [0.5; 3];
+        let painted = |[r, g, b, a]: [u8; 4]| {
+            let a = f64::from(a) / 255.0;
+            [r, g, b].map(|c| f64::from(c) * a + (1.0 - a) * 127.5)
+        };
+        // Full trust: over half grey the pixel paints grey plus the layer,
+        // 127.5 + (61.2, 36, 4.8), with red's need setting the alpha.
+        let exact = add_light(&[(gold, 0.24)], grey, 1.0, white);
+        assert_eq!(exact[3], 122);
+        for (got, want) in painted(exact).into_iter().zip([188.7, 163.5, 132.3]) {
+            assert!((got - want).abs() <= 1.0, "{exact:?}");
+        }
+        // No trust: the layer's own alpha, lighter than plain alpha-over
+        // (125.1, 102.9, 81.9) yet short of the sum where it saturates.
+        let own = add_light(&[(gold, 0.24)], grey, 0.0, white);
+        assert_eq!(own[3], 61);
+        for (got, want) in painted(own).into_iter().zip([158.1, 158.1, 132.3]) {
+            assert!((got - want).abs() <= 1.0, "{own:?}");
+        }
+        // Halfway between.
+        let half = add_light(&[(gold, 0.24)], grey, 0.5, white);
+        assert_eq!(half[3], 92);
+        // Light already as bright as it gets needs no more than its own.
+        assert_eq!(add_light(&[(gold, 0.5)], [1.0; 3], 1.0, white)[3], 128);
+    }
+
+    #[test]
+    fn the_core_light_is_round_white_hot_and_fades_out() {
+        let bitmap = bake(&ImageId::CoreLight {
+            level: 3,
+            size_step: 8,
+        });
+        let (w, h) = (bitmap.width, bitmap.height);
+        for y in 0..h {
+            for x in 0..w {
+                let a = i32::from(alpha(&bitmap, x, y));
+                assert!((a - i32::from(alpha(&bitmap, w - 1 - x, y))).abs() <= 1);
+                assert!((a - i32::from(alpha(&bitmap, y, x))).abs() <= 1);
+            }
+        }
+        let row = h / 2;
+        assert_eq!(bitmap.pixel(w / 2, row), [255; 4]);
+        for x in w / 2..w - 1 {
+            assert!(
+                alpha(&bitmap, x + 1, row) <= alpha(&bitmap, x, row),
+                "x {x}"
+            );
+        }
+        let border = (0..w)
+            .flat_map(|i| [(i, 0), (i, h - 1), (0, i), (w - 1, i)])
+            .map(|(x, y)| alpha(&bitmap, x, y))
+            .max()
+            .unwrap();
+        assert!(border <= 2, "border alpha {border}");
     }
 
     #[test]
@@ -526,6 +716,89 @@ mod tests {
         assert!(alpha_at_t(&bitmap, 1.0) < 20);
         assert_eq!(alpha(&bitmap, 0, 0), 0);
         assert_eq!(alpha(&bitmap, 30, 30), 0);
+    }
+
+    /// The canvas shadow of the hot disc at `(x, y)`: its alpha blurred
+    /// with a Gaussian of `sigma`, integrated numerically over the disc.
+    fn hot_disc_shadow(x: f64, y: f64, disc_radius: f64, sigma: f64) -> f64 {
+        let cell = disc_radius / 48.0;
+        let mut sum = 0.0;
+        for i in -48..48 {
+            for j in -48..48 {
+                let (qx, qy) = ((f64::from(i) + 0.5) * cell, (f64::from(j) + 0.5) * cell);
+                let alpha = gradient_alpha(&CENTRAL_CORE_HOT_STOPS, length(qx, qy) / disc_radius);
+                let d2 = (x - qx).powi(2) + (y - qy).powi(2);
+                sum += alpha * (-d2 / (2.0 * sigma * sigma)).exp() * cell * cell;
+            }
+        }
+        sum / (2.0 * PI * sigma * sigma)
+    }
+
+    #[test]
+    fn the_core_light_adds_up_its_layers() {
+        for (level, size_step) in [(0, 7), (8, 7), (4, 10)] {
+            let spec = core_light_bake(level, size_step);
+            let bitmap = bake(&ImageId::CoreLight { level, size_step });
+            assert_square(&bitmap, GLOW_BAKE_MAX_SIDE);
+            let side = bitmap.width;
+            let scale = f64::from(side) / (2.0 * spec.half_size);
+            let row = side / 2;
+            let y = 0.5 / scale;
+            // From the centre out past the outer edge of every layer.
+            for x in (row..side).step_by(4) {
+                let x_bake = (f64::from(x) + 0.5 - f64::from(side) / 2.0) / scale;
+                let d = length(x_bake, y);
+                let layers = [
+                    (
+                        RadialGradient::BloomInner.color(),
+                        gradient_alpha(&CENTRAL_CORE_BLOOM_INNER_STOPS, d / spec.bloom_radius),
+                    ),
+                    (
+                        RadialGradient::HotHalo.color(),
+                        gradient_alpha(&CENTRAL_CORE_HOT_STOPS, d / spec.halo_radius),
+                    ),
+                    (
+                        CENTRAL_CORE_DISC_GLOW_COLOR,
+                        CENTRAL_CORE_DISC_GLOW_ALPHA
+                            * hot_disc_shadow(x_bake, y, spec.disc_radius, spec.blur / 2.0),
+                    ),
+                    (
+                        RadialGradient::HotDisc.color(),
+                        gradient_alpha(&CENTRAL_CORE_HOT_STOPS, d / spec.disc_radius),
+                    ),
+                ];
+                let want = add_light(
+                    &layers,
+                    spec.light_beneath(d),
+                    CORE_LIGHT_BENEATH_TRUST,
+                    RadialGradient::BloomInner.color(),
+                );
+                let got = bitmap.pixel(x, row);
+                // Premultiplied, so a faint pixel's colour weighs little.
+                let premultiplied =
+                    |p: [u8; 4]| [p[0], p[1], p[2]].map(|c| f64::from(c) * f64::from(p[3]) / 255.0);
+                let (got_p, want_p) = (premultiplied(got), premultiplied(want));
+                for c in 0..3 {
+                    assert!(
+                        (got_p[c] - want_p[c]).abs() <= 4.0,
+                        "level {level} step {size_step} at {d:.1}: {got:?} != {want:?}"
+                    );
+                }
+                assert!(
+                    got[3].abs_diff(want[3]) <= 4,
+                    "at {d:.1}: {got:?} != {want:?}"
+                );
+            }
+            // The outer edge is transparent.
+            assert_eq!(alpha(&bitmap, side - 1, row), 0);
+        }
+        // The pulse grows the blooms and the shadow, not the hot disc.
+        let quiet = core_light_bake(0, 7);
+        let flared = core_light_bake(8, 7);
+        assert!((flared.bloom_radius / quiet.bloom_radius - 1.35).abs() < 1e-9);
+        assert!((flared.halo_radius / quiet.halo_radius - 1.35).abs() < 1e-9);
+        assert!((flared.blur / quiet.blur - 1.35).abs() < 1e-9);
+        assert_eq!(flared.disc_radius, quiet.disc_radius);
     }
 
     #[test]

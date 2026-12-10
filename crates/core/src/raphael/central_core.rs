@@ -3,18 +3,23 @@
 //! layers, 8 slowly rotating glare streaks and the hot disc, all brightened
 //! by the hexadecagon pulse (`centralCoreFlareEnvelope`).
 //!
-//! The radial gradients become [`ImageId::Radial`] stamps (baked by
-//! [`raster::bake`](super::raster::bake) from [`RadialImage::alpha_at`]); each glare streak's linear gradient
-//! becomes [`CENTRAL_CORE_GLARE_PIECES`] butt pieces of stepped alpha; a
-//! glowing line's `shadowBlur` becomes [`GLOW_FALLBACK_LAYERS`].
+//! The outer bloom becomes an [`ImageId::Radial`] stamp (baked by
+//! [`raster::bake`](super::raster::bake) from [`RadialImage::alpha_at`]);
+//! the layers the JS adds together (`lighter`) inside it, the inner bloom,
+//! the hot halo, the hot disc and its shadow, are added on the CPU into one
+//! [`ImageId::CoreLight`] stamp ([`core_light_bake`]), since GPUI has no
+//! additive blending. Each glare streak's linear gradient becomes
+//! [`CENTRAL_CORE_GLARE_PIECES`] butt pieces of stepped alpha; a glowing
+//! line's `shadowBlur` becomes [`GLOW_FALLBACK_LAYERS`].
 
-use super::TAU;
 use super::edge_fade::{edge_fade_profile, radial_edge_fade_ratio, radial_edge_fade_step};
 use super::frame::{
     FrameBuilder, ImageId, LineCap, Rgb, SceneLine, ScenePoint, WALLPAPER_DISC_GLOW_RADIUS,
-    WALLPAPER_DISC_GLOW_STEP,
+    WALLPAPER_PULSE_GLOW_LEVELS,
 };
-use super::math::{clamp01, mix};
+use super::math::{clamp01, mix, normal_cdf};
+use super::rays::FOREGROUND_INCLINED_RAY_COUNT;
+use super::{MINI_SCENE_ZOOM, TAU};
 
 pub const CENTRAL_CORE_PROMINENT_RAY_COUNT: usize = 9;
 pub const CENTRAL_CORE_MINOR_RAY_COUNT: usize = 9;
@@ -73,11 +78,24 @@ pub const CENTRAL_CORE_GLARE_FADE_STOPS: [(f64, f64); 5] = [
 
 /// Native only: pieces of stepped alpha each glare streak is drawn as.
 pub const CENTRAL_CORE_GLARE_PIECES: usize = 10;
-/// Native only: the `shadowBlur` fallback of a glowing line, wider and
-/// fainter strokes under it, as `(extra width per blur pixel, alpha
-/// factor)`. A layer's alpha is the line alpha times the glow colour alpha
-/// times the factor. A first guess, to tune against the JS mini.
-pub const GLOW_FALLBACK_LAYERS: [(f64, f64); 2] = [(1.0, 0.12), (0.4, 0.22)];
+/// Native only: the `shadowBlur` fallback of a glowing line, nested wider
+/// and fainter strokes under it, widest first. Each entry is the outer edge
+/// of one band of the canvas shadow, as its distance past the stroke's half
+/// width in sigmas of the shadow's Gaussian (`blur / 2`); each band takes
+/// the shadow's mean across it ([`glow_fallback_strokes`]), so together
+/// they step down like the JS glow, within about 0.02 alpha.
+pub const GLOW_FALLBACK_LAYERS: [f64; 4] = [2.6, 1.6, 0.95, 0.4];
+/// Native compensation for `lighter`: the core light is baked per step of
+/// this ratio of the hot disc's `shadowBlur` over its radius on screen. The
+/// core radius breathes by under two steps, so a pulse's nine levels need
+/// at most three bakes per size, and the shadow's width errs by 6% at most.
+pub const CORE_LIGHT_SIZE_STEP: f64 = 1.125;
+/// Native compensation for `lighter`: how far the core light's alpha goes
+/// from what its own layers need towards what adding them to the mean
+/// light beneath exactly would need ([`raster::add_light`](super::raster::add_light)'s
+/// `trust`). All the way flattens the rays under the light into a disc;
+/// none leaves the light round the hot disc dimmer than the JS.
+pub const CORE_LIGHT_BENEATH_TRUST: f64 = 0.5;
 
 /// The four radial gradients the core paints (stop list plus colour).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,30 +151,212 @@ impl RadialImage {
     }
 }
 
-/// How [`raster::bake`](super::raster::bake) bakes [`ImageId::HotDiscGlow`], in bake pixels: the canvas shadow
-/// (Gaussian, sigma = `blur / 2`) of a disc of `disc_radius` filled with
-/// `CENTRAL_CORE_HOT_STOPS` alpha, tinted `color`, without the disc itself;
-/// `2 * half_size` pixels square. The stamp carries
-/// `CENTRAL_CORE_DISC_GLOW_ALPHA` and scales it by `disc radius on screen /
-/// disc_radius`.
+/// How [`raster::bake`](super::raster::bake) bakes [`ImageId::CoreLight`],
+/// in bake pixels around the image centre: the layers the JS adds
+/// (`lighter`) at the centre after the outer bloom, at pulse flare `flare`.
+/// Each pixel adds up ([`raster::add_light`](super::raster::add_light)) the
+/// layers of [`layers_at`](Self::layers_at), the hot disc's shadow being
+/// the disc's alpha blurred with a Gaussian of sigma `blur / 2`, with
+/// [`light_beneath`](Self::light_beneath) as the light it covers and
+/// [`CORE_LIGHT_BENEATH_TRUST`]. The image is `2 * half_size` pixels square
+/// and the stamp scales it by `hot disc radius on screen / disc_radius`
+/// (`pixel` up to the size step's rounding). No edge fade is folded in: the
+/// inner bloom ends within a third of the short side, and past the fade
+/// only the shadow's faint tail can reach, as small frames let it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HotDiscGlowBake {
+pub struct CoreLightBake {
+    pub flare: f64,
+    /// Screen pixels per bake pixel.
+    pub pixel: f64,
     pub disc_radius: f64,
     pub blur: f64,
+    pub halo_radius: f64,
+    pub bloom_radius: f64,
     pub half_size: f64,
-    pub color: Rgb,
 }
 
-pub fn hot_disc_glow_bake(blur_step: i16) -> HotDiscGlowBake {
+impl CoreLightBake {
+    /// The added layers `distance` from the centre, as `(colour, alpha)`,
+    /// in JS paint order; `disc_shadow` is the hot disc's blurred alpha
+    /// there.
+    pub fn layers_at(&self, distance: f64, disc_shadow: f64) -> [(Rgb, f64); 4] {
+        let radial = |gradient: RadialGradient, radius: f64| {
+            (
+                gradient.color(),
+                gradient_alpha(gradient.stops(), distance / radius),
+            )
+        };
+        [
+            radial(RadialGradient::BloomInner, self.bloom_radius),
+            radial(RadialGradient::HotHalo, self.halo_radius),
+            (
+                CENTRAL_CORE_DISC_GLOW_COLOR,
+                CENTRAL_CORE_DISC_GLOW_ALPHA * disc_shadow,
+            ),
+            radial(RadialGradient::HotDisc, self.disc_radius),
+        ]
+    }
+
+    /// Native compensation for `lighter`: the JS adds the core light to the
+    /// light under it, where alpha-over hides as much of it as the image
+    /// covers. An image cannot read what it covers, so the bake adds that
+    /// share of its mean round the circle back, which this estimates
+    /// `distance` bake pixels from the centre, as `0..=1` RGB: what the
+    /// frame paints under the stamp there, over black. The rays and the
+    /// spokes are taken as lines spread evenly round the centre (their count,
+    /// width, alpha and glow strokes), each one laid over the others as the
+    /// painter does; then the outer bloom and the glare streaks.
+    pub fn light_beneath(&self, distance: f64) -> [f64; 3] {
+        let rho = distance * self.pixel;
+        let zoom = MINI_SCENE_ZOOM;
+        // `r` on screen: the hot disc is `CENTRAL_CORE_HOT_RADIUS_FACTOR * r`.
+        let r = self.disc_radius * self.pixel / CENTRAL_CORE_HOT_RADIUS_FACTOR;
+        let mut rgb = [0.0; 3];
+        // `lines` lines `width` wide spread round the centre cover a point
+        // this many times on average; with `alpha` each, the light that
+        // gets through them is `exp(-count * alpha)`.
+        let through = |lines: f64, width: f64, alpha: f64| {
+            if rho > 0.0 {
+                (-lines * width / (TAU * rho) * alpha).exp()
+            } else {
+                0.0
+            }
+        };
+        let inner = r * CENTRAL_CORE_RAY_INNER_RADIUS_FACTOR;
+        let (glow_color, glow_alpha) = CENTRAL_RAY_GLOW_COLOR;
+        for (lines, width, alpha, blur, reach) in [
+            (
+                FOREGROUND_INCLINED_RAY_COUNT,
+                CENTRAL_RAY_LINE_WIDTH,
+                CENTRAL_RAY_OPACITY,
+                CENTRAL_RAY_GLOW_BLUR,
+                f64::INFINITY,
+            ),
+            (
+                CENTRAL_CORE_PROMINENT_RAY_COUNT,
+                CENTRAL_RAY_LINE_WIDTH,
+                CENTRAL_RAY_OPACITY,
+                CENTRAL_RAY_GLOW_BLUR,
+                f64::INFINITY,
+            ),
+            (
+                CENTRAL_CORE_MINOR_RAY_COUNT,
+                CENTRAL_CORE_MINOR_RAY_LINE_WIDTH,
+                CENTRAL_CORE_MINOR_RAY_OPACITY,
+                CENTRAL_CORE_MINOR_RAY_GLOW_BLUR,
+                r * CENTRAL_CORE_MINOR_RAY_FACTOR,
+            ),
+        ] {
+            if rho < inner || rho > reach {
+                continue;
+            }
+            let lines = lines as f64;
+            for (stroke, layer) in glow_fallback_strokes(width * zoom, blur, alpha * glow_alpha) {
+                over(&mut rgb, glow_color, through(lines, stroke, layer));
+            }
+            over(
+                &mut rgb,
+                CENTRAL_RAY_STROKE_COLOR,
+                through(lines, width * zoom, alpha),
+            );
+        }
+        let outer = r * CENTRAL_CORE_BLOOM_OUTER_RADIUS_FACTOR * self.flare;
+        let bloom = gradient_alpha(&CENTRAL_CORE_BLOOM_OUTER_STOPS, rho / outer);
+        over(&mut rgb, CENTRAL_CORE_GLOW_COLOR_OUTER, 1.0 - bloom);
+        // Each streak crosses the centre: two lines out of it.
+        let half_length = r * CENTRAL_CORE_GLARE_STREAK_LENGTH_FACTOR;
+        let glare = gradient_alpha(
+            &CENTRAL_CORE_GLARE_FADE_STOPS,
+            0.5 + rho / (2.0 * half_length),
+        ) * CENTRAL_CORE_GLARE_STREAK_ALPHA
+            * self.flare;
+        let streaks = 2.0 * CENTRAL_CORE_GLARE_STREAK_COUNT as f64;
+        over(
+            &mut rgb,
+            CENTRAL_CORE_GLARE_COLOR,
+            through(streaks, CENTRAL_CORE_GLARE_STREAK_WIDTH * zoom, glare),
+        );
+        rgb
+    }
+}
+
+/// `rgb` (`0..=1`) under `color` that lets `through` of it show.
+fn over(rgb: &mut [f64; 3], color: Rgb, through: f64) {
+    for (channel, value) in rgb.iter_mut().zip([color.r, color.g, color.b]) {
+        *channel = *channel * through + f64::from(value) / 255.0 * (1.0 - through);
+    }
+}
+
+/// The bake of the core light at pulse `level / WALLPAPER_PULSE_GLOW_LEVELS`
+/// for a hot disc whose unflared `shadowBlur` is
+/// `CORE_LIGHT_SIZE_STEP^size_step` times its radius on screen.
+pub fn core_light_bake(level: u8, size_step: i16) -> CoreLightBake {
+    let pulse = f64::from(level) / f64::from(WALLPAPER_PULSE_GLOW_LEVELS);
+    let flare = central_core_flare_envelope(pulse);
     let disc_radius = WALLPAPER_DISC_GLOW_RADIUS;
-    let blur = disc_radius * WALLPAPER_DISC_GLOW_STEP.powi(i32::from(blur_step));
-    HotDiscGlowBake {
+    let ratio = CORE_LIGHT_SIZE_STEP.powi(i32::from(size_step));
+    let blur = disc_radius * ratio * flare;
+    let bloom_radius = disc_radius * CENTRAL_CORE_BLOOM_INNER_RADIUS_FACTOR
+        / CENTRAL_CORE_HOT_RADIUS_FACTOR
+        * flare;
+    CoreLightBake {
+        flare,
+        pixel: CENTRAL_CORE_DISC_GLOW_BLUR / ratio / disc_radius,
         disc_radius,
         blur,
-        // `bakeShadowLayer`'s pad: 2 blurs and 2 px around the shape.
-        half_size: disc_radius + 2.0 * blur + 2.0,
-        color: CENTRAL_CORE_DISC_GLOW_COLOR,
+        halo_radius: disc_radius * CENTRAL_CORE_HOT_HALO_FACTOR * flare,
+        bloom_radius,
+        // `bakeShadowLayer`'s pad for the shadow: 2 blurs and 2 px.
+        half_size: bloom_radius.max(disc_radius + 2.0 * blur + 2.0),
     }
+}
+
+/// The canvas shadow of a straight stroke of `half_width` pixels across it,
+/// `x` pixels from its centre line: the stroke blurred with a Gaussian of
+/// `sigma`, per unit of shadow alpha.
+pub fn line_shadow(x: f64, half_width: f64, sigma: f64) -> f64 {
+    if sigma <= 0.0 {
+        return if x.abs() <= half_width { 1.0 } else { 0.0 };
+    }
+    normal_cdf((x + half_width) / sigma) - normal_cdf((x - half_width) / sigma)
+}
+
+/// The mean of [`line_shadow`] for `x` from `from` to `to`.
+fn line_shadow_mean(from: f64, to: f64, half_width: f64, sigma: f64) -> f64 {
+    if sigma <= 0.0 || to <= from {
+        return line_shadow((from + to) / 2.0, half_width, sigma);
+    }
+    // The integral of the normal distribution function: t P(t) + p(t).
+    let integral = |t: f64| t * normal_cdf(t) + (-t * t / 2.0).exp() / TAU.sqrt();
+    let at =
+        |x: f64| sigma * (integral((x + half_width) / sigma) - integral((x - half_width) / sigma));
+    (at(to) - at(from)) / (to - from)
+}
+
+/// The strokes, widest first, that draw the `shadowBlur` of a line
+/// `width_px` wide (final pixels) whose shadow alpha is `alpha` (line alpha
+/// times shadow colour alpha), as `(width_px, alpha)`: one per
+/// [`GLOW_FALLBACK_LAYERS`] band, each alpha chosen so the bands stacked
+/// with alpha-over reach the shadow's mean across the band, which keeps the
+/// glow's light.
+pub fn glow_fallback_strokes(
+    width_px: f64,
+    blur_px: f64,
+    alpha: f64,
+) -> [(f64, f64); GLOW_FALLBACK_LAYERS.len()] {
+    let half_width = width_px / 2.0;
+    let sigma = blur_px / 2.0;
+    let mut below = 0.0;
+    std::array::from_fn(|i| {
+        let outer = GLOW_FALLBACK_LAYERS[i];
+        let inner = GLOW_FALLBACK_LAYERS.get(i + 1).copied().unwrap_or(0.0);
+        let (from, to) = (half_width + inner * sigma, half_width + outer * sigma);
+        let target = (alpha * line_shadow_mean(from, to, half_width, sigma)).clamp(0.0, 0.999);
+        // Over what the wider strokes already lay: 1 - (1 - below)(1 - a).
+        let layer = (1.0 - (1.0 - target) / (1.0 - below)).max(0.0);
+        below = target.max(below);
+        (2.0 * (half_width + outer * sigma), layer)
+    })
 }
 
 /// `opticalCycle`: the phase as a fraction of a turn.
@@ -253,13 +453,13 @@ pub fn draw_glow_segments(
             .map(|&(from, to)| SceneLine { from, to, alpha })
             .collect()
     };
-    for (extra_width, factor) in GLOW_FALLBACK_LAYERS {
-        // `shadowBlur` is not zoomed: its width is added in final pixels.
+    // `shadowBlur` is not zoomed: the bands are laid out in final pixels.
+    for (width_px, layer_alpha) in glow_fallback_strokes(width * zoom, blur, alpha * glow_alpha) {
         builder.segments(
             glow_color,
-            width + extra_width * blur / zoom,
+            width_px / zoom,
             LineCap::Round,
-            &with_alpha(alpha * glow_alpha * factor),
+            &with_alpha(layer_alpha),
         );
     }
     builder.segments(
@@ -380,29 +580,26 @@ pub fn draw_central_core(builder: &mut FrameBuilder, phase: f64, pulse: f64) {
     let flare = central_core_flare_envelope(pulse);
     let bloom_outer = r * CENTRAL_CORE_BLOOM_OUTER_RADIUS_FACTOR * flare;
     paint_radial_glow_layer(builder, RadialGradient::BloomOuter, bloom_outer);
-    let bloom_inner = r * CENTRAL_CORE_BLOOM_INNER_RADIUS_FACTOR * flare;
-    paint_radial_glow_layer(builder, RadialGradient::BloomInner, bloom_inner);
-    let hot = r * CENTRAL_CORE_HOT_RADIUS_FACTOR;
-    let halo = hot * CENTRAL_CORE_HOT_HALO_FACTOR * flare;
-    paint_radial_glow_layer(builder, RadialGradient::HotHalo, halo);
+    // The JS screens the glare over the halo and adds the hot disc on top;
+    // over the white-hot light a streak would only dim it, so it goes under.
     draw_core_glare_streaks(builder, r, phase, flare);
 
-    // The hot disc's `shadowBlur` (drawn under the disc), baked per 3% step of
-    // blur / radius like `stampWallpaperDiscGlow`.
-    let disc_px = hot * builder.zoom();
-    let blur = CENTRAL_CORE_DISC_GLOW_BLUR * flare;
-    let blur_step = (blur / disc_px).ln() / WALLPAPER_DISC_GLOW_STEP.ln();
-    let blur_step = blur_step
+    // The inner bloom, the hot halo, the hot disc and its `shadowBlur`, added
+    // together: per pulse level and per step of blur / disc radius.
+    let levels = f64::from(WALLPAPER_PULSE_GLOW_LEVELS);
+    let level = (clamp01(pulse) * levels).round() as u8;
+    let disc_px = r * CENTRAL_CORE_HOT_RADIUS_FACTOR * builder.zoom();
+    let size_step = (CENTRAL_CORE_DISC_GLOW_BLUR / disc_px).ln() / CORE_LIGHT_SIZE_STEP.ln();
+    let size_step = size_step
         .round()
         .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
-    let bake = hot_disc_glow_bake(blur_step);
+    let bake = core_light_bake(level, size_step);
     builder.stamp(
-        ImageId::HotDiscGlow { blur_step },
+        ImageId::CoreLight { level, size_step },
         (cx, cy),
         bake.half_size * disc_px / bake.disc_radius,
-        CENTRAL_CORE_DISC_GLOW_ALPHA,
+        1.0,
     );
-    paint_radial_glow_layer(builder, RadialGradient::HotDisc, hot);
 }
 
 #[cfg(test)]
@@ -410,6 +607,7 @@ mod tests {
     use super::*;
     use crate::raphael::MINI_SCENE_ZOOM;
     use crate::raphael::frame::{Op, Point, Segment};
+    use crate::raphael::test_compositor::Compositor;
 
     const PHASE: f64 = 2.5856727538923416;
     const PULSE: f64 = 0.9573316036278081;
@@ -512,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn blooms_glare_and_hot_disc_follow_the_flare() {
+    fn blooms_glare_and_core_light_follow_the_flare() {
         let ops = core_ops(240.0, 240.0, PHASE, PULSE);
         let stamps: Vec<_> = ops
             .iter()
@@ -526,55 +724,54 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let radial = |gradient| {
-            stamps
-                .iter()
-                .find(|s| matches!(s.0, ImageId::Radial(image) if image.gradient == gradient))
-                .copied()
-                .unwrap()
+        assert_eq!(stamps.len(), 2, "{stamps:?}");
+        // The outer bloom, alone, as a radial image.
+        let (ImageId::Radial(outer), size, alpha, centre) = stamps[0] else {
+            panic!("{stamps:?}");
         };
-        for (gradient, half_size) in [
-            (RadialGradient::BloomOuter, 197.82343548749063),
-            (RadialGradient::BloomInner, 64.67304621706424),
-            (RadialGradient::HotHalo, 15.06501547173967),
-            (RadialGradient::HotDisc, 6.268943000390176),
-        ] {
-            let (image, size, alpha, centre) = radial(gradient);
-            assert!(
-                (f64::from(size) - half_size).abs() < 1e-3,
-                "{gradient:?} {size}"
-            );
-            assert_eq!(alpha, 1.0);
-            assert_eq!((centre.x, centre.y), (120.0, 120.0));
-            let ImageId::Radial(image) = image else {
-                unreachable!()
-            };
-            assert_eq!(
-                image.edge_fade_step.is_some(),
-                gradient == RadialGradient::BloomOuter
-            );
-        }
+        assert_eq!(outer.gradient, RadialGradient::BloomOuter);
+        assert!(
+            (f64::from(size) - 197.82343548749063).abs() < 1e-3,
+            "{size}"
+        );
+        assert_eq!(alpha, 1.0);
+        assert_eq!((centre.x, centre.y), (120.0, 120.0));
         // The outer bloom fades out before the edge, as the JS mask does.
-        let (ImageId::Radial(outer), size, ..) = radial(RadialGradient::BloomOuter) else {
-            unreachable!()
-        };
+        assert!(outer.edge_fade_step.is_some());
         close(outer.alpha_at(0.3), 0.11);
         assert_eq!(outer.alpha_at(115.2 / f64::from(size) + 0.02), 0.0);
         assert!(outer.alpha_at(0.55) < gradient_alpha(&CENTRAL_CORE_BLOOM_OUTER_STOPS, 0.55));
 
-        // The hot disc's glow is stamped just before the disc.
-        let glow = stamps
-            .iter()
-            .position(|s| matches!(s.0, ImageId::HotDiscGlow { .. }))
-            .unwrap();
-        assert!(matches!(
-            stamps[glow + 1].0,
-            ImageId::Radial(RadialImage {
-                gradient: RadialGradient::HotDisc,
-                ..
-            })
-        ));
-        assert!((f64::from(stamps[glow].2) - 0.85).abs() < 1e-6);
+        // Then the added light, last: pulse 0.957 is level 8 of 8, and the
+        // hot disc (6.2689 px) has a 20 px blur, 1.125^10 times its radius.
+        let (image, size, alpha, centre) = stamps[1];
+        assert_eq!(
+            image,
+            ImageId::CoreLight {
+                level: 8,
+                size_step: 10
+            }
+        );
+        assert!(matches!(ops.last(), Some(Op::Stamp { .. })));
+        assert_eq!(alpha, 1.0);
+        assert_eq!((centre.x, centre.y), (120.0, 120.0));
+        let bake = core_light_bake(8, 10);
+        // The inner bloom's JS radius, 64.673 px, is the image's, flared by
+        // level 8 (1.35) instead of the pulse's 1.335.
+        close(bake.half_size, bake.bloom_radius);
+        let level_error = 1.35 / central_core_flare_envelope(PULSE);
+        assert!(
+            (f64::from(size) / 64.67304621706424 - level_error).abs() < 1e-5,
+            "{size}"
+        );
+        // The halo (15.065 px) likewise, and the hot disc (6.2689 px), which
+        // the pulse does not grow, exactly.
+        let px = f64::from(size) / bake.half_size;
+        assert!((bake.halo_radius * px / 15.06501547173967 - level_error).abs() < 1e-5);
+        assert!((bake.disc_radius * px - 6.268943000390176).abs() < 1e-3);
+        // The disc's 27 px shadow, within the size step's 6%.
+        let blur = bake.blur * px;
+        assert!((blur / (20.0 * 1.35) - 1.0).abs() < 0.0625, "{blur}");
 
         let (color, width, glare) = ops
             .iter()
@@ -600,13 +797,88 @@ mod tests {
         assert!(glare.iter().all(|s| !s.round_from && !s.round_to));
     }
 
+    /// The JS shadow of a straight line across it, as alpha `x` pixels from
+    /// its centre: the line's coverage (`half_width` either side) blurred
+    /// with a Gaussian of `sigma`, integrated numerically.
+    fn canvas_line_shadow(x: f64, half_width: f64, sigma: f64) -> f64 {
+        let steps = 2000;
+        let dx = 2.0 * half_width / f64::from(steps);
+        (0..steps)
+            .map(|i| {
+                let t = x - (-half_width + (f64::from(i) + 0.5) * dx);
+                (-t * t / (2.0 * sigma * sigma)).exp() * dx
+            })
+            .sum::<f64>()
+            / (sigma * TAU.sqrt())
+    }
+
     #[test]
-    fn the_hot_disc_glow_bake_scales_with_its_step() {
-        let bake = hot_disc_glow_bake(0);
+    fn a_glowing_line_steps_down_like_the_canvas_shadow() {
+        for (width, alpha, blur) in [
+            (
+                CENTRAL_RAY_LINE_WIDTH,
+                CENTRAL_RAY_OPACITY,
+                CENTRAL_RAY_GLOW_BLUR,
+            ),
+            (
+                CENTRAL_CORE_MINOR_RAY_LINE_WIDTH,
+                CENTRAL_CORE_MINOR_RAY_OPACITY,
+                CENTRAL_CORE_MINOR_RAY_GLOW_BLUR,
+            ),
+        ] {
+            let mut builder = FrameBuilder::new(400.0, 400.0);
+            let line = ((170.0, 200.0), (230.0, 200.0));
+            draw_glow_segments(&mut builder, &[line], width, alpha, blur);
+            let ops = builder.finish().ops;
+            let (glow, stroke) = ops.split_at(ops.len() - 1);
+            assert!(
+                matches!(stroke[0], Op::Segments { color, .. } if color == CENTRAL_RAY_STROKE_COLOR)
+            );
+            let half_width = width * MINI_SCENE_ZOOM / 2.0;
+            let sigma = blur / 2.0;
+            let mut compositor = Compositor::default();
+            let (mut native, mut canvas) = (0.0, 0.0);
+            let mut x = half_width + 0.25;
+            while x < half_width + 4.0 * sigma {
+                // Red is 255 in the glow colour: red over black is the alpha.
+                let got = compositor.at(glow, 200.0, 200.0 + x as f32)[0];
+                let want =
+                    alpha * CENTRAL_RAY_GLOW_COLOR.1 * canvas_line_shadow(x, half_width, sigma);
+                // The bands' steps plus the painter's 8-bit alpha.
+                assert!(
+                    (got - want).abs() <= 0.025,
+                    "{width} at {x}: {got} != {want}"
+                );
+                native += got;
+                canvas += want;
+                x += 0.25;
+            }
+            // The glow carries the shadow's light, give or take an eighth (the
+            // faint minor spokes' bands are a few 8-bit alpha steps).
+            assert!(
+                (native / canvas - 1.0).abs() <= 0.125,
+                "{native} / {canvas}"
+            );
+            // Nothing past the shadow's visible reach.
+            let far = compositor.at(glow, 200.0, (200.0 + half_width + 4.0 * sigma) as f32)[0];
+            assert_eq!(far, 0.0);
+        }
+    }
+
+    #[test]
+    fn the_core_light_bake_scales_with_its_steps() {
+        let bake = core_light_bake(0, 0);
+        close(bake.flare, 1.0);
         close(bake.disc_radius, 64.0);
         close(bake.blur, 64.0);
-        close(bake.half_size, 64.0 + 2.0 * 64.0 + 2.0);
-        assert_eq!(bake.color, CENTRAL_CORE_DISC_GLOW_COLOR);
-        close(hot_disc_glow_bake(10).blur, 64.0 * 1.03_f64.powi(10));
+        close(bake.halo_radius, 64.0 * 1.8);
+        close(bake.bloom_radius, 64.0 * 3.4 / 0.44);
+        close(bake.half_size, bake.bloom_radius);
+        close(
+            core_light_bake(0, 12).half_size,
+            64.0 + 2.0 * 64.0 * 1.125_f64.powi(12) + 2.0,
+        );
+        close(core_light_bake(0, 10).blur, 64.0 * 1.125_f64.powi(10));
+        close(core_light_bake(4, 0).flare, 1.175);
     }
 }

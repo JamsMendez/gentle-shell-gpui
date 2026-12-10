@@ -29,6 +29,24 @@ pub fn pingpong01(x: f64) -> f64 {
     if cycle <= 1.0 { cycle } else { 2.0 - cycle }
 }
 
+/// Native only: the standard normal distribution function `P(X <= x)`,
+/// within 1.5e-7 (Abramowitz and Stegun 7.1.26), for the Gaussian canvas
+/// shadow's cross-section.
+pub fn normal_cdf(x: f64) -> f64 {
+    let z = x.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let erf = 1.0 - poly * (-z * z).exp();
+    if x >= 0.0 {
+        0.5 * (1.0 + erf)
+    } else {
+        0.5 * (1.0 - erf)
+    }
+}
+
 /// `mulberry32`: the scene's seeded generator, bit-exact with the JS
 /// closure (`Math.imul`, `>>> 0`).
 #[derive(Clone, Debug)]
@@ -94,5 +112,17 @@ mod tests {
         close(pingpong01(0.75), 0.75);
         close(pingpong01(1.5), 0.5);
         close(pingpong01(2.25), 0.25);
+    }
+
+    #[test]
+    fn the_normal_distribution_function_matches_its_table() {
+        for (x, p) in [
+            (0.0, 0.5),
+            (1.0, 0.841_344_746_068_543),
+            (-1.96, 0.024_997_895_148_220_4),
+            (3.0, 0.998_650_101_968_37),
+        ] {
+            assert!((normal_cdf(x) - p).abs() < 2e-7, "{x}: {}", normal_cdf(x));
+        }
     }
 }
