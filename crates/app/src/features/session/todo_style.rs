@@ -59,7 +59,7 @@ pub fn follow<T: 'static>(cx: &mut Context<T>) -> Subscription {
 }
 
 #[cfg(test)]
-pub(super) fn set_test_style(style: TodoStyle, cx: &mut App) {
+pub(crate) fn set_test_style(style: TodoStyle, cx: &mut App) {
     update(cx, |c| c.style = style);
 }
 

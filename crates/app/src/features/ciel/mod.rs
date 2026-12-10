@@ -3,21 +3,63 @@
 //! origin of their own (see `browser::Isolation::Ciel`), so they need no
 //! network and no CielWin. Which file a request names, the page rewrite and
 //! the scene addresses live in [`gentle_core::ciel`]. Where the active
-//! agent's scene shows (nowhere, the workspaces sidebar or the right
-//! sidebar) is a setting (`cielScene`, off by default) kept here; the block
-//! itself is the workspace's (`workspace::sidebars::ciel`).
+//! agent's scene shows (nowhere, the workspaces sidebar, the right sidebar
+//! or the task panel) is a setting (`cielScene`, off by default) kept here;
+//! the block itself is the workspace's (`workspace::sidebars::ciel`), which
+//! lends a task panel a [`PanelSlot`] to draw it in.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
 use std::collections::HashMap;
 
 use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Bounds, Context, Global, IntoElement, ParentElement as _,
-    Pixels, Render, Styled as _, Window, WindowId, canvas, div,
+    AnyView, App, AppContext as _, Bounds, Context, Entity, Global, IntoElement,
+    ParentElement as _, Pixels, Render, Styled as _, Window, WindowId, canvas, div,
 };
 
+use crate::features::browser::WebSurface;
 use crate::shared::themes;
+
+/// Bounds measured during a frame's prepaint, read when it paints or when
+/// the next frame is laid out.
+pub type Measured = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// The scene's place at the bottom of a task panel
+/// ([`Placement::Panel`]): what the workspace, which owns the scene's page,
+/// lends the session view of the active tab's focused agent pane. The
+/// session measures the room and the block where they draw; the workspace
+/// decides the block's side and what covers it.
+#[derive(Clone)]
+pub struct PanelSlot {
+    /// The panel's cards area as laid out: the room above the block.
+    pub room: Measured,
+    /// The block as laid out.
+    pub block: Measured,
+    /// The composer's column as laid out, its menus and prompts included:
+    /// the block steps aside where they reach it.
+    pub composer: Measured,
+    /// The block's side this frame (at 100 %) and the page it shows; `None`
+    /// while the room is still measured or too small.
+    pub shown: Option<(f32, Entity<WebSurface>)>,
+}
+
+impl PartialEq for PanelSlot {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.room, &other.room)
+            && Rc::ptr_eq(&self.block, &other.block)
+            && Rc::ptr_eq(&self.composer, &other.composer)
+            && match (&self.shown, &other.shown) {
+                (None, None) => true,
+                (Some((a, page)), Some((b, other))) => {
+                    a == b && page.entity_id() == other.entity_id()
+                }
+                _ => false,
+            }
+    }
+}
 
 struct CielSceneChoice(Placement);
 
@@ -73,6 +115,16 @@ impl Global for Tooltips {}
 /// Wrap a tooltip so a Ciel block learns where it draws.
 pub fn measured_tooltip(tip: AnyView, cx: &mut App) -> AnyView {
     cx.new(|_| MeasuredTooltip { tip }).into()
+}
+
+/// [`measured_tooltip`] while the scene goes to `at`; the tooltip as it is
+/// otherwise.
+pub fn measured_tooltip_at(at: Placement, tip: AnyView, cx: &mut App) -> AnyView {
+    if placement(cx) == at {
+        measured_tooltip(tip, cx)
+    } else {
+        tip
+    }
 }
 
 /// The measured tooltip of `window` this frame, if one draws.
@@ -312,6 +364,12 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["cielScene"], serde_json::json!("right"));
         assert_eq!(saved["theme"], serde_json::json!("Nord"), "other keys stay");
+
+        write(&path, Placement::Panel).unwrap();
+        assert_eq!(read(&path), Placement::Panel);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["cielScene"], serde_json::json!("panel"));
 
         write(&path, Placement::Left).unwrap();
         assert_eq!(read(&path), Placement::Left);

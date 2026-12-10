@@ -2582,6 +2582,11 @@ impl Render for SessionView {
         // Where the task list shows (Configuration › Appearance).
         let todo_look = self.todo_style_now(rem_size, cx);
         let todo_floats = self.todo_panel_floats(rem_size);
+        let panel_was = self.todo.panel_shown.get();
+        // The composer's column, its menus and prompts included, where the
+        // workspace's Ciel scene sits at the task panel's foot: the scene
+        // steps aside where they reach it.
+        let composer_room = self.ciel_slot.as_ref().map(|slot| slot.composer.clone());
         let main = v_flex()
             .relative()
             .flex_1()
@@ -2750,6 +2755,16 @@ impl Render for SessionView {
                                     d.max_w(max)
                                 })
                                 .gap_1p5()
+                                .when_some(composer_room, |d, room| {
+                                    d.child(
+                                        canvas(
+                                            move |bounds, _, _| room.set(Some(bounds)),
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                })
                                 .when(todo_look == TodoStyle::Card && !surface_open, |d| {
                                     d.children(self.render_todo_card(cx))
                                 })
@@ -2786,6 +2801,18 @@ impl Render for SessionView {
             // Last, so it lies over the conversation and the composer both.
             // No `occlude()`: a drop anywhere on the tab must still reach it.
             .children(veil.then(|| self.render_drop_veil(cx)));
+        let side_panel = if todo_floats {
+            None
+        } else {
+            self.render_todo_panel(rem_size, false, cx)
+        };
+        // The workspace lends the Ciel scene's place to a drawn task panel
+        // only: tell it, a frame on, when this one comes or goes.
+        if panel_was != self.todo.panel_shown.get()
+            && crate::features::ciel::placement(cx) == gentle_core::ciel::Placement::Panel
+        {
+            window.on_next_frame(|window, _| window.refresh());
+        }
 
         h_flex()
             .key_context(CONTEXT)
@@ -2799,9 +2826,7 @@ impl Render for SessionView {
             .relative()
             .size_full()
             .child(main)
-            .when(!todo_floats, |d| {
-                d.children(self.render_todo_panel(rem_size, false, cx))
-            })
+            .children(side_panel)
             .children(self.genui.render_pinned(cx))
             .children(self.render_link_menu())
     }

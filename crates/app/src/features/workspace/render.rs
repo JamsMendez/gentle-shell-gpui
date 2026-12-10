@@ -344,16 +344,21 @@ impl Render for Workspace {
             && tabs_width > 0.
             && !covered;
         self.sync_tab_list(tabs_listed, window, cx);
-        // The Ciel scene: in the expanded workspaces sidebar or the docked
-        // right sidebar, as chosen; its page steps aside while anything
-        // covers the window or that sidebar slides (a native view isn't
-        // clipped by the sliding surface).
+        // The Ciel scene: in the expanded workspaces sidebar, the docked
+        // right sidebar or the focused agent's task panel, as chosen; its
+        // page steps aside while anything covers the window or that sidebar
+        // slides (a native view isn't clipped by the sliding surface), and
+        // in the task panel while a sidebar floats over the panes or a
+        // browser card fills them.
         let (ciel_listed, ciel_moving) = match crate::features::ciel::placement(cx) {
             gentle_core::ciel::Placement::Left => (
                 vertical_tabs && tabs_width > 0. && !geometry.compact,
                 tabs_moving,
             ),
             gentle_core::ciel::Placement::Right => (files_sidebar.is_some(), files_moving),
+            gentle_core::ciel::Placement::Panel => {
+                (true, active_overlay.is_some() || maximized.is_some())
+            }
             gentle_core::ciel::Placement::Off => (false, false),
         };
         self.sync_ciel(ciel_listed, pages_covered || ciel_moving, window, cx);
@@ -1130,6 +1135,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_toggle_floating_terminal))
             .child(workspace)
             .children(self.render_floating_terminal(cx))
+            .children(self.panel_ciel_cover(cx))
     }
 }
 

@@ -8,6 +8,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use gentle_core::ciel::{BLOCK_PAD, Placement};
 use gentle_core::todo_view::{self, Change, Corner, Progress, TodoStyle};
 use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
@@ -175,6 +176,39 @@ fn panel_card(name: String, count: String, bar: Option<Div>, rows: Vec<AnyElemen
         .children(rows)
 }
 
+/// The workspace's Ciel scene at the panel's foot, below its cards and
+/// beside the composer: as wide as the panel, edge to edge, so the scene's
+/// circle (as wide as the block is tall) sits centered; its bottom padding
+/// matches the composer's, so both end on one line. `None` until the
+/// workspace gives it a side.
+fn panel_ciel_block(slot: &crate::features::ciel::PanelSlot) -> Option<AnyElement> {
+    let (side, page) = slot.shown.clone()?;
+    let block = slot.block.clone();
+    Some(
+        div()
+            .flex_none()
+            .w_full()
+            .pb(rems(BLOCK_PAD / 16.))
+            .child(
+                div()
+                    .id("task-panel-ciel-scene")
+                    .debug_selector(|| "task-panel-ciel-scene".into())
+                    .relative()
+                    .w_full()
+                    .h(rems(side / 16.))
+                    .overflow_hidden()
+                    // Where it is, for the workspace to know what covers it.
+                    .child(
+                        canvas(move |bounds, _, _| block.set(Some(bounds)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
+                    .child(page),
+            )
+            .into_any_element(),
+    )
+}
+
 /// A one-line panel row: a marker, a name and a quieter detail after it,
 /// hover-lit and clickable (the caller adds the press).
 fn compact_row(
@@ -195,7 +229,12 @@ fn compact_row(
         .rounded_lg()
         .cursor_pointer()
         .hover(|d| d.bg(ui::surface_hover()))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        // Measured where it draws while the Ciel scene sits at the panel's
+        // bottom, so the scene steps aside from it.
+        .tooltip(move |window, cx| {
+            let tip = Tooltip::new(tip.clone()).build(window, cx);
+            crate::features::ciel::measured_tooltip_at(Placement::Panel, tip, cx)
+        })
         .child(
             div()
                 .flex_none()
@@ -344,7 +383,12 @@ impl RenderOnce for PanelTaskRow {
                             .debug_selector(|| "todo-panel-task-title".into())
                             .when(clipped, |title| {
                                 title.tooltip(move |_, cx| {
-                                    cx.new(|_| TaskTooltip(full_title.clone())).into()
+                                    let tip = cx.new(|_| TaskTooltip(full_title.clone())).into();
+                                    crate::features::ciel::measured_tooltip_at(
+                                        Placement::Panel,
+                                        tip,
+                                        cx,
+                                    )
                                 })
                             })
                             .relative()
@@ -365,7 +409,12 @@ impl RenderOnce for PanelTaskRow {
                                 .debug_selector(|| "todo-panel-task-note".into())
                                 .when(note_clipped, |line| {
                                     line.tooltip(move |_, cx| {
-                                        cx.new(|_| TaskTooltip(note.clone())).into()
+                                        let tip = cx.new(|_| TaskTooltip(note.clone())).into();
+                                        crate::features::ciel::measured_tooltip_at(
+                                            Placement::Panel,
+                                            tip,
+                                            cx,
+                                        )
                                     })
                                 })
                                 .relative()
@@ -933,6 +982,52 @@ impl SessionView {
                 items,
             )
         });
+        let list = v_flex()
+            .id("todo-panel-list")
+            .size_full()
+            .scroll_y()
+            .py_3()
+            // Clear of the conversation's scroll rail, whose ticks
+            // sit on its right edge.
+            .pl_3()
+            .pr_3()
+            // One floating card per section, separated by space.
+            .gap_3()
+            .children(tasks)
+            .children(helpers)
+            .children(jobs);
+        // The workspace's Ciel scene, while it goes here: the cards keep the
+        // room above it, measured, and the block takes the panel's bottom.
+        let ciel = self.ciel_slot.clone();
+        let block = ciel.as_ref().and_then(panel_ciel_block);
+        let list = match ciel {
+            None => list.into_any_element(),
+            Some(slot) => {
+                let room = slot.room;
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                if room.replace(Some(bounds)) != Some(bounds) {
+                                    // The workspace sizes the block from it.
+                                    window.on_next_frame(|window, _| window.refresh());
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(list)
+                    .into_any_element()
+            }
+        };
         Some(
             v_flex()
                 .debug_selector(|| "todo-panel".into())
@@ -940,22 +1035,8 @@ impl SessionView {
                 .flex_none()
                 .w(rems(PANEL_W / 16.))
                 .h_full()
-                .child(
-                    v_flex()
-                        .id("todo-panel-list")
-                        .size_full()
-                        .scroll_y()
-                        .py_3()
-                        // Clear of the conversation's scroll rail, whose ticks
-                        // sit on its right edge.
-                        .pl_3()
-                        .pr_3()
-                        // One floating card per section, separated by space.
-                        .gap_3()
-                        .children(tasks)
-                        .children(helpers)
-                        .children(jobs),
-                )
+                .child(list)
+                .children(block)
                 .with_animation(
                     "todo-panel-in",
                     Animation::new(Duration::from_millis(280)),
@@ -966,6 +1047,12 @@ impl SessionView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The workspace lent this tab the Ciel scene's place.
+    #[cfg(test)]
+    pub(crate) fn has_ciel_slot(&self) -> bool {
+        self.ciel_slot.is_some()
     }
 
     /// "Show 3 more" / "Show less" under a panel section.

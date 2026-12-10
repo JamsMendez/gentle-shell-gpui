@@ -43,24 +43,32 @@ impl Scene {
 pub const SETTINGS_KEY: &str = "cielScene";
 
 /// Where the scene block shows: nowhere (the default), at the foot of the
-/// workspaces sidebar, or at the very bottom of the right sidebar.
+/// workspaces sidebar, at the very bottom of the right sidebar, or at the
+/// bottom of the active agent's task panel (task list style Panel).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Placement {
     #[default]
     Off,
     Left,
     Right,
+    Panel,
 }
 
 impl Placement {
-    pub const ALL: [Placement; 3] = [Placement::Off, Placement::Left, Placement::Right];
+    pub const ALL: [Placement; 4] = [
+        Placement::Off,
+        Placement::Left,
+        Placement::Right,
+        Placement::Panel,
+    ];
 
-    /// The saved value: `"off"`, `"left"` or `"right"`.
+    /// The saved value: `"off"`, `"left"`, `"right"` or `"panel"`.
     pub fn name(self) -> &'static str {
         match self {
             Placement::Off => "off",
             Placement::Left => "left",
             Placement::Right => "right",
+            Placement::Panel => "panel",
         }
     }
 
@@ -90,9 +98,9 @@ pub const BLOCK_MAX: f32 = 200.;
 pub const BLOCK_MIN: f32 = 96.;
 /// The room the block takes below its side (its bottom padding).
 pub const BLOCK_PAD: f32 = 8.;
-/// The least the content above keeps (the workspace list, or the right
-/// sidebar's panel; about five rows): it has priority, so the block yields
-/// first.
+/// The least the content above keeps (the workspace list, the right
+/// sidebar's panel or the task panel's cards; about five rows): it has
+/// priority, so the block yields first.
 pub const LIST_MIN: f32 = 180.;
 
 /// The side of the sidebar's scene block, at 100 % interface size, or
@@ -638,10 +646,16 @@ mod tests {
         assert_eq!(Placement::Off.to_json(), json!("off"));
         assert_eq!(Placement::Left.to_json(), json!("left"));
         assert_eq!(Placement::Right.to_json(), json!("right"));
+        assert_eq!(Placement::Panel.to_json(), json!("panel"));
         assert_eq!(
             Placement::from_json(Some(&json!("right"))),
             Placement::Right
         );
+        assert_eq!(
+            Placement::from_json(Some(&json!("panel"))),
+            Placement::Panel
+        );
+        assert_eq!(Placement::ALL.len(), 4);
         assert_eq!(SETTINGS_KEY, "cielScene");
     }
 
@@ -660,6 +674,8 @@ mod tests {
         for value in [
             json!("yes"),
             json!("Left"),
+            json!("Panel"),
+            json!("task-panel"),
             json!(""),
             json!(1),
             json!(null),

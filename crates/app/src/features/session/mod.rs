@@ -199,6 +199,10 @@ pub struct SessionView {
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
+    /// Where the workspace's Ciel scene draws at the bottom of this tab's
+    /// task panel, while it goes there and this is the active tab's
+    /// focused agent (`features::ciel::PanelSlot`).
+    ciel_slot: Option<crate::features::ciel::PanelSlot>,
     /// Another machine's session this tab follows instead of a backend of
     /// its own: conversation-only, never saved.
     remote: Option<crate::features::remote::SessionRef>,
@@ -528,6 +532,7 @@ impl SessionView {
             canvas: None,
             runs_on: None,
             web_shown: false,
+            ciel_slot: None,
             remote: None,
             reconnecting: false,
             served: None,
@@ -869,6 +874,25 @@ impl SessionView {
             self.genui.set_obscured(!shown, cx);
             cx.notify();
         }
+    }
+
+    /// Lend (or take back) the place of the workspace's Ciel scene at the
+    /// bottom of the task panel; the tab draws again when it changes.
+    pub fn set_ciel_slot(
+        &mut self,
+        slot: Option<crate::features::ciel::PanelSlot>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ciel_slot != slot {
+            self.ciel_slot = slot;
+            cx.notify();
+        }
+    }
+
+    /// The task list shows as its Panel (a column or floating beside the
+    /// conversation), as of the last drawn frame.
+    pub fn task_panel_shown(&self) -> bool {
+        self.todo.panel_shown.get()
     }
 
     pub fn composer(&self) -> Entity<TextareaState> {

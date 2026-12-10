@@ -520,7 +520,7 @@ fn choose_tabs(p: &mut LayoutProfile, layout: TabLayout) {
 const TAB_LAYOUTS: [TabLayout; 2] = [TabLayout::Horizontal, TabLayout::Vertical];
 
 /// Where the Ciel scene shows, as the selector lists it.
-const CIEL_PLACEMENTS: [(gentle_core::ciel::Placement, &str); 3] = [
+const CIEL_PLACEMENTS: [(gentle_core::ciel::Placement, &str); 4] = [
     (
         gentle_core::ciel::Placement::Off,
         "settings.appearance.layout.ciel_scene_off",
@@ -532,6 +532,10 @@ const CIEL_PLACEMENTS: [(gentle_core::ciel::Placement, &str); 3] = [
     (
         gentle_core::ciel::Placement::Right,
         "settings.appearance.layout.ciel_scene_right",
+    ),
+    (
+        gentle_core::ciel::Placement::Panel,
+        "settings.appearance.layout.ciel_scene_panel",
     ),
 ];
 
