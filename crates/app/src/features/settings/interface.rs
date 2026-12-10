@@ -789,6 +789,121 @@ impl SettingsView {
                 }),
             ),
         ))
+        .child(self.ciel_sound_row(gentle_core::ciel::Alert::Failed, cx))
+        .child(self.ciel_sound_row(gentle_core::ciel::Alert::Warning, cx))
+        .when_some(self.ciel_sound_note.clone(), |d, note| {
+            d.child(div().text_xs().text_color(ui::danger()).child(note))
+        })
+    }
+
+    /// An alert's sound: the file imported for it (none: silent), to
+    /// choose or clear.
+    fn ciel_sound_row(&self, alert: gentle_core::ciel::Alert, cx: &mut Context<Self>) -> Div {
+        use gentle_core::ciel::Alert;
+        let (title, hint, id) = match alert {
+            Alert::Failed => (
+                "settings.appearance.layout.ciel_failed_sound",
+                "settings.appearance.layout.ciel_failed_sound_hint",
+                "layout-ciel-failed-sound",
+            ),
+            Alert::Warning => (
+                "settings.appearance.layout.ciel_warning_sound",
+                "settings.appearance.layout.ciel_warning_sound_hint",
+                "layout-ciel-warning-sound",
+            ),
+        };
+        let current = crate::features::ciel::sound(alert, cx);
+        let shown = current
+            .clone()
+            .unwrap_or_else(|| language::text(cx, "settings.appearance.layout.ciel_sound_none"));
+        setting(
+            language::text(cx, title),
+            Some(language::text(cx, hint).into()),
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().text_xs().text_color(ui::muted()).child(shown))
+                .child(
+                    ActionButton::new((id, 0usize))
+                        .secondary()
+                        .xsmall()
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .label(language::text(
+                            cx,
+                            "settings.appearance.layout.ciel_sound_choose",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_ciel_sound(alert, cx);
+                        })),
+                )
+                .when(current.is_some(), |d| {
+                    d.child(
+                        ActionButton::new((id, 1usize))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash))
+                            .label(language::text(
+                                cx,
+                                "settings.appearance.layout.ciel_sound_clear",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ciel_sound_note = None;
+                                crate::features::ciel::clear_sound(alert, cx);
+                                cx.notify();
+                            })),
+                    )
+                }),
+        )
+    }
+
+    /// Ask for a WAV, MP3 or OGG file to play when `alert` shows.
+    fn pick_ciel_sound(&mut self, alert: gentle_core::ciel::Alert, cx: &mut Context<Self>) {
+        let prompt = language::text(cx, "settings.appearance.layout.ciel_sound_prompt");
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.import_ciel_sound(alert, &path, cx));
+        })
+        .detach();
+    }
+
+    fn import_ciel_sound(
+        &mut self,
+        alert: gentle_core::ciel::Alert,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::ciel::SoundError;
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        self.ciel_sound_note = match crate::features::ciel::import_sound(alert, path, cx) {
+            Ok(_) => None,
+            Err(SoundError::Unsupported) => Some(format!(
+                "\u{201c}{name}\u{201d} {}",
+                language::text(cx, "settings.appearance.layout.ciel_sound_unsupported")
+            )),
+            Err(SoundError::TooLarge) => Some(format!(
+                "\u{201c}{name}\u{201d} {}",
+                language::text(cx, "settings.appearance.layout.ciel_sound_too_large")
+            )),
+            Err(SoundError::Io(err)) => Some(format!(
+                "{} {err}",
+                language::text(cx, "settings.appearance.layout.ciel_sound_couldnt_copy")
+            )),
+        };
+        cx.notify();
     }
 
     /// Tool placement: where each of the workspace's tools sits (title bar,

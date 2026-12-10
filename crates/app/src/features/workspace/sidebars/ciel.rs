@@ -18,6 +18,9 @@
 //! menus and prompts reach it or a sidebar or a maximized card covers the
 //! panes. It is only to look at: a click on it never takes the keyboard
 //! from the app.
+//!
+//! An alert that shows plays its imported sound once, in the page (see
+//! `features::ciel`); a kind with no sound, or no block drawn, is silent.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -26,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{
     Alert, AlertChange, AlertSignals, BLOCK_PAD, Placement, Scene, alert_change, alert_ms,
-    alert_script, block_side,
+    alert_script, block_side, sound_script,
 };
 use gpui_kit::FocusHandle;
 
@@ -93,6 +96,15 @@ fn fit(
     let width = f32::from(room.size.width) / scale - 2. * inset;
     let height = f32::from(room.size.height) / scale + drawn.map_or(0., |side| side + BLOCK_PAD);
     block_side(width, height)
+}
+
+/// The sound `change` plays: a shown alert's, when one was imported for
+/// its kind.
+fn ciel_sound(change: Option<AlertChange>, cx: &App) -> Option<Alert> {
+    match change {
+        Some(AlertChange::Show(alert)) => crate::features::ciel::sound(alert, cx).map(|_| alert),
+        _ => None,
+    }
 }
 
 /// A menu holds the keyboard (as of the last drawn frame).
@@ -176,15 +188,20 @@ impl Workspace {
         }
         let scene = self.active_ciel_scene();
         let on_load = self.ciel_alert_left(Instant::now());
+        let sound = ciel_sound(alert, cx);
         match &mut self.ciel.surface {
             Some((surface, shown)) => {
                 if *shown != scene {
-                    // The page loads afresh: the alert on it comes along.
+                    // The page loads afresh: the alert on it, and the sound
+                    // it just started, come along.
                     *shown = scene;
-                    let url = crate::features::ciel::scene_url(scene, on_load);
+                    let url = crate::features::ciel::scene_url(scene, on_load, sound);
                     surface.update(cx, |surface, cx| surface.navigate(url, cx));
                 } else if let Some(change) = alert {
                     surface.read(cx).evaluate(&alert_script(change));
+                    if let Some(sound) = sound {
+                        surface.read(cx).evaluate(&sound_script(sound));
+                    }
                 }
                 // Decorative: a page that took the keyboard (macOS) gives it
                 // back to the app.
@@ -193,7 +210,7 @@ impl Workspace {
                 }
             }
             None => {
-                let url = crate::features::ciel::scene_url(scene, on_load);
+                let url = crate::features::ciel::scene_url(scene, on_load, sound);
                 self.ciel.surface = Some((cx.new(|_| WebSurface::ciel(url)), scene));
             }
         }
@@ -557,6 +574,38 @@ mod tests {
             );
             ws.panes.get_mut(&first).unwrap().needs_you = false;
             assert_eq!(ws.follow_ciel_alert(up), Some(AlertChange::Hide));
+        });
+    }
+
+    #[gpui::test]
+    fn a_shown_alert_plays_its_kinds_imported_sound_only(cx: &mut TestAppContext) {
+        use gentle_core::ciel::{Alert, AlertChange};
+        cx.update(|cx| {
+            let show = |alert| Some(AlertChange::Show(alert));
+            assert_eq!(
+                super::ciel_sound(show(Alert::Failed), cx),
+                None,
+                "none imported"
+            );
+            crate::features::ciel::set_sound_for_test(Alert::Failed, Some("failed.wav"), cx);
+            assert_eq!(
+                super::ciel_sound(show(Alert::Failed), cx),
+                Some(Alert::Failed)
+            );
+            assert_eq!(
+                super::ciel_sound(show(Alert::Warning), cx),
+                None,
+                "the warning has none"
+            );
+            assert_eq!(super::ciel_sound(Some(AlertChange::Hide), cx), None);
+            assert_eq!(super::ciel_sound(None, cx), None);
+            crate::features::ciel::set_sound_for_test(Alert::Warning, Some("warning.ogg"), cx);
+            assert_eq!(
+                super::ciel_sound(show(Alert::Warning), cx),
+                Some(Alert::Warning)
+            );
+            crate::features::ciel::set_sound_for_test(Alert::Failed, None, cx);
+            assert_eq!(super::ciel_sound(show(Alert::Failed), cx), None, "cleared");
         });
     }
 
