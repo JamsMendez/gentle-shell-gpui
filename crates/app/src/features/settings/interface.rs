@@ -754,6 +754,15 @@ impl SettingsView {
             |p, visible| p.original_controls = visible,
             cx,
         ))
+        .child(setting(
+            language::text(cx, "settings.appearance.layout.ciel_scene"),
+            Some(language::text(cx, "settings.appearance.layout.ciel_scene_hint").into()),
+            switch(
+                "layout-ciel-scene",
+                crate::features::ciel::shown(cx),
+                cx.listener(|_, on: &bool, _, cx| crate::features::ciel::set_shown(*on, cx)),
+            ),
+        ))
     }
 
     /// Tool placement: where each of the workspace's tools sits (title bar,

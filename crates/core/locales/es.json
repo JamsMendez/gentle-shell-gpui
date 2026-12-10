@@ -30,6 +30,8 @@
   "settings.appearance.layout.title_utilities_hint": "Diseño de paneles, música, bandeja y notificaciones.",
   "settings.appearance.layout.original_controls": "Controles originales",
   "settings.appearance.layout.original_controls_hint": "Menú de Configuración y los interruptores originales de los paneles.",
+  "settings.appearance.layout.ciel_scene": "Escena de Ciel",
+  "settings.appearance.layout.ciel_scene_hint": "Muestra una escena animada de Ciel bajo Agente y Terminal que sigue al agente activo: trabajando, explorando o esperando. Se oculta cuando a la barra lateral le falta espacio.",
   "settings.appearance.layout.tool_placement": "Ubicación de las herramientas",
   "settings.appearance.layout.tool_placement_hint": "Elige una ubicación para cada atajo o arrástralo a una de las ubicaciones de abajo. Arrastra las filas para reordenarlas. Profiles, Providers y Configuration quedan abajo en las barras verticales. Las herramientas ocultas siguen disponibles en Commands.",
   "settings.appearance.layout.git_history": "Git History está disponible dentro del panel de Git.",

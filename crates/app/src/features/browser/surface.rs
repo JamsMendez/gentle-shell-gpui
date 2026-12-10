@@ -162,10 +162,6 @@ impl WebSurface {
     /// like a sandbox, starting at `url` (a `features::ciel::scene_url`).
     /// Its page shows the surface's opaque background where the mini
     /// variant's root is transparent.
-    #[expect(
-        dead_code,
-        reason = "the sidebar scene block (odd/tasks/ciel-agent-scene.md T3) loads it"
-    )]
     pub fn ciel(url: String) -> Self {
         Self {
             sandbox: Some(Isolation::Ciel),

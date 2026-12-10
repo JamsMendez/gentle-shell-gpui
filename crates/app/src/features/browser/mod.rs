@@ -106,10 +106,6 @@ pub struct SandboxPage {
 #[derive(Clone)]
 pub(crate) enum Isolation {
     Sandbox(Sandbox),
-    #[expect(
-        dead_code,
-        reason = "the sidebar scene block (odd/tasks/ciel-agent-scene.md T3) loads it"
-    )]
     Ciel,
 }
 

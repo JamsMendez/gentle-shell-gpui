@@ -20,9 +20,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTERROR, IDC_ARROW, LoadCursorW,
+    RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetWindowPos, WM_SETCURSOR, WNDCLASSW, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
@@ -65,6 +67,16 @@ unsafe extern "system" fn popup_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A disabled popup (a Ciel scene) answers a click with HTERROR, which
+    // `DefWindowProcW` would beep at: keep the arrow, silently.
+    if message == WM_SETCURSOR && (lparam.0 & 0xFFFF) as u16 as i16 as i32 == HTERROR {
+        unsafe {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(arrow));
+            }
+        }
+        return LRESULT(1);
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
@@ -164,6 +176,14 @@ impl NativeView {
             None => builder,
         }
         .build_as_child(&Parent(popup));
+        // A Ciel scene is only to look at: disabled (its web view with it),
+        // a click on it neither takes the keyboard from the app nor reaches
+        // the page.
+        if matches!(sandbox, Some(super::Isolation::Ciel)) {
+            unsafe {
+                let _ = EnableWindow(popup, false);
+            }
+        }
         match webview {
             Ok(webview) => Ok(Self {
                 webview: Some(webview),

@@ -30,6 +30,8 @@
   "settings.appearance.layout.title_utilities_hint": "Pane layout, music, tray and notifications.",
   "settings.appearance.layout.original_controls": "Original controls",
   "settings.appearance.layout.original_controls_hint": "Configuration menu and original panel switches.",
+  "settings.appearance.layout.ciel_scene": "Ciel scene",
+  "settings.appearance.layout.ciel_scene_hint": "Shows an animated Ciel scene below Agent and Terminal that follows the active agent: working, exploring or waiting. It hides when the sidebar is short of room.",
   "settings.appearance.layout.tool_placement": "Tool placement",
   "settings.appearance.layout.tool_placement_hint": "Choose a location for each shortcut or drag it onto a location below. Drag rows to reorder. Profiles, Providers and Configuration stay at the bottom of vertical rails. Hidden tools remain available in Commands.",
   "settings.appearance.layout.git_history": "Git History is available inside the Git panel.",

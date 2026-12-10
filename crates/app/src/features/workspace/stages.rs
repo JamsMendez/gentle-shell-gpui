@@ -1128,6 +1128,20 @@ impl Workspace {
             })
     }
 
+    /// Where each card outside a pane reports itself (floating or docked;
+    /// unset while not drawn), for what must step aside from them.
+    pub(super) fn floating_card_geometry(
+        &self,
+        cx: &App,
+    ) -> Vec<std::rc::Rc<crate::features::browser::CardGeometry>> {
+        self.stages
+            .iter()
+            .map(|stage| stage.panel.read(cx))
+            .filter(|panel| panel.pane().is_none())
+            .map(|panel| panel.geometry.clone())
+            .collect()
+    }
+
     /// Cards measure themselves while drawn; forget last frame's bounds so a
     /// card that is not drawn (or is under a screen) is no navigation target.
     /// Promoted pages are cached pane views and keep theirs for occlusion.
@@ -1692,6 +1706,7 @@ mod tests {
                     tab_remote_roots: HashMap::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
+                    ciel: Default::default(),
                     closed: Vec::new(),
                     recent_folders: Vec::new(),
                     music: cx.new(|cx| Music::new(window, cx)),

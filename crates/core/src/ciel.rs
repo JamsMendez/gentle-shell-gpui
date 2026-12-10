@@ -39,6 +39,35 @@ impl Scene {
     }
 }
 
+/// Key of the app's `settings.json`: whether the sidebar shows the scene.
+pub const SETTINGS_KEY: &str = "cielScene";
+
+/// The saved choice: off unless it is `true`.
+pub fn shown_from_json(value: Option<&serde_json::Value>) -> bool {
+    value.and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
+/// The sidebar block's largest side (at 100 % interface size): the mini
+/// scene is a circle as wide as the block's shorter side.
+pub const BLOCK_MAX: f32 = 200.;
+/// Its smallest side: below it the scene isn't worth the room.
+pub const BLOCK_MIN: f32 = 96.;
+/// The room the block takes below its side (its bottom padding).
+pub const BLOCK_PAD: f32 = 8.;
+/// The least the workspace list above keeps (about five rows): the list has
+/// priority, so the block yields first.
+pub const LIST_MIN: f32 = 180.;
+
+/// The side of the sidebar's scene block, at 100 % interface size, or
+/// `None` when it doesn't fit. `width` is the room across, inside the
+/// block's padding; `list_room` the height the workspace list would have
+/// without the block. Measured against the room without the block, the
+/// answer doesn't flip once the block takes its share.
+pub fn block_side(width: f32, list_room: f32) -> Option<f32> {
+    let side = width.min(BLOCK_MAX);
+    (side >= BLOCK_MIN && list_room - side - BLOCK_PAD >= LIST_MIN).then_some(side)
+}
+
 /// What an agent tab is doing, as far as its scene cares: whether its turn
 /// runs, and how many of the tool calls still running only explore
 /// ([`is_exploring_tool`]).
@@ -561,5 +590,40 @@ mod tests {
             assert!(response.body.is_empty());
             assert_eq!(response.content_type, None);
         }
+    }
+
+    #[test]
+    fn the_scene_setting_is_off_unless_saved_true() {
+        assert!(!shown_from_json(None));
+        assert!(!shown_from_json(Some(&json!(false))));
+        assert!(!shown_from_json(Some(&json!("yes"))));
+        assert!(!shown_from_json(Some(&json!(1))));
+        assert!(shown_from_json(Some(&json!(true))));
+        assert_eq!(SETTINGS_KEY, "cielScene");
+    }
+
+    #[test]
+    fn the_block_is_as_wide_as_the_sidebar_up_to_its_largest() {
+        let room = 1000.;
+        assert_eq!(block_side(150., room), Some(150.));
+        assert_eq!(block_side(BLOCK_MAX, room), Some(BLOCK_MAX));
+        assert_eq!(block_side(420., room), Some(BLOCK_MAX));
+    }
+
+    #[test]
+    fn a_sidebar_too_narrow_shows_no_block() {
+        assert_eq!(block_side(BLOCK_MIN, 1000.), Some(BLOCK_MIN));
+        assert_eq!(block_side(BLOCK_MIN - 1., 1000.), None);
+    }
+
+    /// The workspace list keeps at least [`LIST_MIN`] under the block; the
+    /// block yields first.
+    #[test]
+    fn the_list_keeps_its_room_before_the_block_shows() {
+        let side = 180.;
+        let exact = LIST_MIN + side + BLOCK_PAD;
+        assert_eq!(block_side(side, exact), Some(side));
+        assert_eq!(block_side(side, exact - 1.), None);
+        assert_eq!(block_side(side, 0.), None);
     }
 }

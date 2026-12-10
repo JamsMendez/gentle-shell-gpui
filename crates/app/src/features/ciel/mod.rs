@@ -2,9 +2,60 @@
 //! `Wallpaper/Web`) embedded in the executable and served from memory on an
 //! origin of their own (see `browser::Isolation::Ciel`), so they need no
 //! network and no CielWin. Which file a request names, the page rewrite and
-//! the scene addresses live in [`gentle_core::ciel`].
+//! the scene addresses live in [`gentle_core::ciel`]. Whether the sidebar
+//! shows the active agent's scene is a setting (`cielScene`, off by
+//! default) kept here; the block itself is the workspace's
+//! (`workspace::sidebars::ciel`).
+
+use std::path::Path;
 
 use gentle_core::ciel::{self, Response, Scene};
+use gpui_kit::{App, Global};
+
+use crate::shared::themes;
+
+struct CielSceneChoice(bool);
+
+impl Global for CielSceneChoice {}
+
+/// Read the saved choice.
+pub fn init(cx: &mut App) {
+    let shown = themes::store_path().is_some_and(|path| read(&path));
+    cx.set_global(CielSceneChoice(shown));
+}
+
+/// The sidebar shows the scene (Configuration › Appearance › Workspace).
+pub fn shown(cx: &App) -> bool {
+    cx.try_global::<CielSceneChoice>()
+        .is_some_and(|choice| choice.0)
+}
+
+/// Show or hide the scene and save the choice; every window redraws.
+pub fn set_shown(shown: bool, cx: &mut App) {
+    cx.set_global(CielSceneChoice(shown));
+    cx.refresh_windows();
+    if let Some(path) = themes::store_path()
+        && let Err(err) = write(&path, shown)
+    {
+        eprintln!("gentle-shell-gpui: could not save the Ciel scene setting: {err}");
+    }
+}
+
+/// The choice a test runs with, without writing the user's settings.
+#[cfg(test)]
+pub fn set_for_test(shown: bool, cx: &mut App) {
+    cx.set_global(CielSceneChoice(shown));
+}
+
+/// The choice saved in the settings file at `path` (off when missing).
+fn read(path: &Path) -> bool {
+    ciel::shown_from_json(themes::read_key(path, ciel::SETTINGS_KEY).as_ref())
+}
+
+/// Save the choice in the settings file at `path`, keeping its other keys.
+fn write(path: &Path, shown: bool) -> std::io::Result<()> {
+    themes::write_key(path, ciel::SETTINGS_KEY, serde_json::Value::Bool(shown))
+}
 
 /// The scheme the scenes are served on, apart from the generative UI
 /// sandbox's (`gentleui`).
@@ -85,13 +136,6 @@ pub fn origin_url(path: &str) -> String {
 
 /// The address a `WebSurface::ciel` loads to show `scene` (its mini
 /// variant at 30 fps).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the sidebar scene block (odd/tasks/ciel-agent-scene.md T3) loads it"
-    )
-)]
 pub fn scene_url(scene: Scene) -> String {
     origin_url(&ciel::scene_path(scene))
 }
@@ -179,6 +223,40 @@ mod tests {
         let mut table: Vec<String> = FILES.iter().map(|(name, _)| name.to_string()).collect();
         table.sort();
         assert_eq!(table, on_disk);
+    }
+
+    /// A fresh folder under the system temp dir, removed by the test.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-ciel-{tag}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_scene_setting_is_saved_and_read_back() {
+        let dir = scratch("setting");
+        let path = dir.join("settings.json");
+        assert!(!read(&path), "off without a settings file");
+        std::fs::write(&path, r#"{"theme":"Nord"}"#).unwrap();
+        assert!(!read(&path), "off without the key");
+
+        write(&path, true).unwrap();
+        assert!(read(&path));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["cielScene"], serde_json::json!(true));
+        assert_eq!(saved["theme"], serde_json::json!("Nord"), "other keys stay");
+
+        write(&path, false).unwrap();
+        assert!(!read(&path));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

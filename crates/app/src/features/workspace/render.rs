@@ -344,6 +344,15 @@ impl Render for Workspace {
             && tabs_width > 0.
             && !covered;
         self.sync_tab_list(tabs_listed, window, cx);
+        // The Ciel scene: only in the expanded sidebar; its page steps aside
+        // while anything covers the window or the sidebar slides (a native
+        // view isn't clipped by the sliding surface).
+        self.sync_ciel(
+            vertical_tabs && tabs_width > 0. && !geometry.compact,
+            pages_covered || tabs_moving,
+            window,
+            cx,
+        );
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
             let concealed = pages_covered
