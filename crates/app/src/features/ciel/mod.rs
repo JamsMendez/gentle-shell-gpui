@@ -13,18 +13,26 @@
 //! `settings.json` (`failed.<ext>`, `warning.<ext>`), its name saved there
 //! (`cielFailedSound`, `cielWarningSound`), and served on the scene origin
 //! (`sounds/<kind>`), where the page plays it.
+//!
+//! The page's native view draws above GPUI, so it steps aside while
+//! something covers it; in its place the block draws the scene's still
+//! ([`still_layer`]), a picture of the page taken while it showed
+//! ([`decode_still`]), so a dialog, a menu or a tooltip draws over the
+//! scene instead of over an empty block.
 
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use std::collections::HashMap;
 
 use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Bounds, Context, Entity, Global, IntoElement,
-    ParentElement as _, Pixels, Render, Styled as _, Window, WindowId, canvas, div,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, Global, ImageSource,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, RenderImage,
+    Styled as _, Window, WindowId, canvas, div, img,
 };
 
 use crate::features::browser::WebSurface;
@@ -51,6 +59,10 @@ pub struct PanelSlot {
     /// The block's side this frame (at 100 %) and the page it shows; `None`
     /// while the room is still measured or too small.
     pub shown: Option<(f32, Entity<WebSurface>)>,
+    /// The scene's still, drawn in the page's place while it is covered.
+    pub still: Option<Arc<RenderImage>>,
+    /// Something covers the window this frame (the page steps aside).
+    pub concealed: bool,
 }
 
 impl PartialEq for PanelSlot {
@@ -65,7 +77,50 @@ impl PartialEq for PanelSlot {
                 }
                 _ => false,
             }
+            && match (&self.still, &other.still) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && self.concealed == other.concealed
     }
+}
+
+/// The debug selector of the scene's still, where it draws.
+pub const STILL_SELECTOR: &str = "ciel-scene-still";
+
+/// A PNG of the scene's page as a picture GPUI draws: straight alpha kept
+/// (the scene's background is transparent), in GPUI's BGRA order. `None`
+/// for bytes that aren't a PNG.
+pub fn decode_still(png: &[u8]) -> Option<RenderImage> {
+    let mut pixels = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
+/// The scene's `still`, filling the block, while `page` is covered (by
+/// what covers the window, `concealed`, or as last painted): drawn in the
+/// GPUI tree, so what covers the block draws over it. Nothing while the
+/// page shows, or with no still of this scene yet.
+pub fn still_layer(
+    page: &Entity<WebSurface>,
+    still: Option<&Arc<RenderImage>>,
+    concealed: bool,
+    cx: &App,
+) -> Option<AnyElement> {
+    let still = still?.clone();
+    (concealed || page.read(cx).is_covered()).then(|| {
+        div()
+            .debug_selector(|| STILL_SELECTOR.into())
+            .absolute()
+            .inset_0()
+            .child(img(ImageSource::Render(still)).size_full())
+            .into_any_element()
+    })
 }
 
 struct CielSceneChoice(Placement);
@@ -693,6 +748,25 @@ mod tests {
         assert_eq!(script.status, 200);
         let url = scene_url(Scene::Idle, None, Some(ciel::Alert::Warning));
         assert!(url.ends_with("/idle/index.html?variant=mini&fps=30#sound=warning"));
+    }
+
+    #[test]
+    fn a_still_keeps_its_transparency_in_gpuis_pixel_order() {
+        let mut picture = image::RgbaImage::new(2, 1);
+        picture.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        picture.put_pixel(1, 0, image::Rgba([200, 100, 50, 0]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(picture)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let still = decode_still(png.get_ref()).expect("a PNG decodes");
+        let size = still.size(0);
+        assert_eq!((size.width.0, size.height.0), (2, 1));
+        assert_eq!(
+            still.as_bytes(0).unwrap(),
+            &[30, 20, 10, 255, 50, 100, 200, 0]
+        );
+        assert!(decode_still(b"not a picture").is_none());
     }
 
     #[test]

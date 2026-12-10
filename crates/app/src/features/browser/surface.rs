@@ -303,8 +303,9 @@ impl WebSurface {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_covered(&self) -> bool {
+    /// Something covers the page (as last set): its native view is out of
+    /// sight.
+    pub fn is_covered(&self) -> bool {
         self.covered
     }
 

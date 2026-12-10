@@ -180,10 +180,12 @@ fn panel_card(name: String, count: String, bar: Option<Div>, rows: Vec<AnyElemen
 /// beside the composer: as wide as the panel, edge to edge, so the scene's
 /// circle (as wide as the block is tall) sits centered; its bottom padding
 /// matches the composer's, so both end on one line. `None` until the
-/// workspace gives it a side.
-fn panel_ciel_block(slot: &crate::features::ciel::PanelSlot) -> Option<AnyElement> {
+/// workspace gives it a side. While the page is covered, the scene's still
+/// draws in its place, under what covers it.
+fn panel_ciel_block(slot: &crate::features::ciel::PanelSlot, cx: &App) -> Option<AnyElement> {
     let (side, page) = slot.shown.clone()?;
     let block = slot.block.clone();
+    let still = crate::features::ciel::still_layer(&page, slot.still.as_ref(), slot.concealed, cx);
     Some(
         div()
             .flex_none()
@@ -203,6 +205,7 @@ fn panel_ciel_block(slot: &crate::features::ciel::PanelSlot) -> Option<AnyElemen
                             .absolute()
                             .inset_0(),
                     )
+                    .children(still)
                     .child(page),
             )
             .into_any_element(),
@@ -1002,7 +1005,7 @@ impl SessionView {
         // The workspace's Ciel scene, while it goes here: the cards keep the
         // room above it, measured, and the block takes the panel's bottom.
         let ciel = self.ciel_slot.clone();
-        let block = ciel.as_ref().and_then(panel_ciel_block);
+        let block = ciel.as_ref().and_then(|slot| panel_ciel_block(slot, cx));
         let list = match ciel {
             None => list.into_any_element(),
             Some(slot) => {

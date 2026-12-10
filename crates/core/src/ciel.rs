@@ -398,6 +398,44 @@ pub fn scene_path_with_sound(
     }
 }
 
+/// How often the scene's still is taken again while it shows, at most.
+pub const STILL_EVERY_MS: u64 = 2000;
+
+/// How long a page that started loading gets to draw before its still is
+/// taken.
+pub const STILL_SETTLE_MS: u64 = 1000;
+
+/// What decides whether the scene's still is taken now: the picture drawn
+/// in its place while something covers its native view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StillClock {
+    /// The page runs and shows, uncovered: only then is it on screen to
+    /// take.
+    pub visible: bool,
+    /// The app's window is the active one.
+    pub window_active: bool,
+    /// A still was asked for and hasn't come back.
+    pub taking: bool,
+    /// Milliseconds since the page showing started loading.
+    pub since_load_ms: u64,
+    /// Milliseconds since this page's last still was asked for; `None`
+    /// when it has none yet.
+    pub since_still_ms: Option<u64>,
+}
+
+/// Take the scene's still now: once a visible page has had time to draw,
+/// then again every [`STILL_EVERY_MS`] while the window is active. One at
+/// a time, and none while the page is hidden, off or covered.
+pub fn still_due(clock: StillClock) -> bool {
+    if !clock.visible || clock.taking || clock.since_load_ms < STILL_SETTLE_MS {
+        return false;
+    }
+    match clock.since_still_ms {
+        None => true,
+        Some(ms) => clock.window_active && ms >= STILL_EVERY_MS,
+    }
+}
+
 /// The Content-Type of a servable file, by extension.
 pub fn content_type(path: &str) -> Option<&'static str> {
     let extension = path.rsplit_once('.')?.1;
@@ -847,6 +885,62 @@ mod tests {
             HOST_SCRIPT_TAG,
             r#"<script src="../shared/host.js"></script>"#
         );
+    }
+
+    fn clock(since_load_ms: u64, since_still_ms: Option<u64>) -> StillClock {
+        StillClock {
+            visible: true,
+            window_active: true,
+            taking: false,
+            since_load_ms,
+            since_still_ms,
+        }
+    }
+
+    #[test]
+    fn a_shown_scene_takes_its_first_still_once_it_has_drawn() {
+        assert!(!still_due(clock(0, None)), "just started loading");
+        assert!(!still_due(clock(STILL_SETTLE_MS - 1, None)));
+        assert!(still_due(clock(STILL_SETTLE_MS, None)));
+        // The first one comes even with the window in the background.
+        let background = StillClock {
+            window_active: false,
+            ..clock(STILL_SETTLE_MS, None)
+        };
+        assert!(still_due(background));
+    }
+
+    #[test]
+    fn the_still_is_taken_again_at_most_every_two_seconds_while_active() {
+        let at = |ms| clock(60_000, Some(ms));
+        assert!(!still_due(at(0)));
+        assert!(!still_due(at(STILL_EVERY_MS - 1)));
+        assert!(still_due(at(STILL_EVERY_MS)));
+        assert!(still_due(at(STILL_EVERY_MS * 10)));
+        let background = StillClock {
+            window_active: false,
+            ..at(STILL_EVERY_MS * 10)
+        };
+        assert!(!still_due(background), "no refresh in the background");
+    }
+
+    #[test]
+    fn no_still_is_taken_while_covered_hidden_or_already_taking() {
+        let hidden = StillClock {
+            visible: false,
+            ..clock(60_000, None)
+        };
+        assert!(!still_due(hidden));
+        let hidden_stale = StillClock {
+            visible: false,
+            ..clock(60_000, Some(60_000))
+        };
+        assert!(!still_due(hidden_stale));
+        let taking = StillClock {
+            taking: true,
+            ..clock(60_000, None)
+        };
+        assert!(!still_due(taking));
     }
 
     #[test]

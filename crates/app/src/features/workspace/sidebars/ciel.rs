@@ -16,22 +16,26 @@
 //! while its sidebar slides, and while a measured tooltip or a floating
 //! browser card overlaps it; in the task panel, also while the composer's
 //! menus and prompts reach it or a sidebar or a maximized card covers the
-//! panes. It is only to look at: a click on it never takes the keyboard
-//! from the app.
+//! panes. Meanwhile the block draws the scene's still in its place, under
+//! what covers it: a picture of the page taken while it showed (once it has
+//! drawn, then every couple of seconds while the window is active; see
+//! [`still_due`]), dropped with the page and when the scene changes. It is
+//! only to look at: a click on it never takes the keyboard from the app.
 //!
 //! An alert that shows plays its imported sound once, in the page (see
 //! `features::ciel`); a kind with no sound, or no block drawn, is silent.
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{
-    Alert, AlertChange, AlertSignals, BLOCK_PAD, Placement, Scene, alert_change, alert_ms,
-    alert_script, block_side, sound_script,
+    Alert, AlertChange, AlertSignals, BLOCK_PAD, Placement, Scene, StillClock, alert_change,
+    alert_ms, alert_script, block_side, sound_script, still_due,
 };
-use gpui_kit::FocusHandle;
+use gpui_kit::{FocusHandle, RenderImage};
 
 use super::*;
 use crate::features::browser::WebSurface;
@@ -44,6 +48,12 @@ const BLOCK_INSET: f32 = 8.;
 /// The key context of an open menu (gpui-component's `PopupMenu`, a
 /// context menu or a dropdown): it holds the keyboard while open.
 const MENU_CONTEXT: &str = "PopupMenu";
+
+/// How often the block asks whether the scene's still is due.
+const STILL_TICK: Duration = Duration::from_millis(500);
+
+/// How long a still may take to come back before another is asked for.
+const STILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(in super::super) struct CielBlock {
@@ -75,6 +85,25 @@ pub(in super::super) struct CielBlock {
     watched: Option<(PaneId, AlertSignals)>,
     /// The alert on the page and when it started.
     alert: Option<(Alert, Instant)>,
+    /// The scene's still: the page's picture as last taken, drawn in its
+    /// place while something covers it.
+    still: Option<Arc<RenderImage>>,
+    /// The page's loads (a new page, another scene): a still of an earlier
+    /// one is dropped when it comes back.
+    load: u64,
+    /// When the page showing started loading (once it runs).
+    loaded_at: Option<Instant>,
+    /// When this page's last still was asked for.
+    still_at: Option<Instant>,
+    /// A still was asked for and hasn't come back.
+    taking: bool,
+    /// Asks, while the page exists, whether a still is due.
+    stills: Option<Task<()>>,
+}
+
+/// Milliseconds from `then` to `now`.
+fn ms_since(then: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(then).as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The block's side for a room measured at `room`, given the block drawn
@@ -173,6 +202,8 @@ impl Workspace {
             self.ciel.focus = None;
             if let Some((surface, _)) = self.ciel.surface.take() {
                 surface.update(cx, |surface, cx| surface.hide(cx));
+                self.ciel.stills = None;
+                self.forget_ciel_still(window);
             }
             self.lend_ciel_slot(target.filter(|_| listed), cx);
             return;
@@ -189,6 +220,7 @@ impl Workspace {
         let scene = self.active_ciel_scene();
         let on_load = self.ciel_alert_left(Instant::now());
         let sound = ciel_sound(alert, cx);
+        let mut restarted = false;
         match &mut self.ciel.surface {
             Some((surface, shown)) => {
                 if *shown != scene {
@@ -197,6 +229,7 @@ impl Workspace {
                     *shown = scene;
                     let url = crate::features::ciel::scene_url(scene, on_load, sound);
                     surface.update(cx, |surface, cx| surface.navigate(url, cx));
+                    restarted = true;
                 } else if let Some(change) = alert {
                     surface.read(cx).evaluate(&alert_script(change));
                     if let Some(sound) = sound {
@@ -212,9 +245,124 @@ impl Workspace {
             None => {
                 let url = crate::features::ciel::scene_url(scene, on_load, sound);
                 self.ciel.surface = Some((cx.new(|_| WebSurface::ciel(url)), scene));
+                self.forget_ciel_still(window);
+                self.ciel.stills = Some(cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(STILL_TICK).await;
+                        if this
+                            .update_in(cx, |ws, window, cx| ws.take_ciel_still(window, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }));
             }
         }
+        if restarted {
+            // Another scene: the last one's still goes.
+            self.forget_ciel_still(window);
+            self.ciel.loaded_at = Some(Instant::now());
+        }
         self.lend_ciel_slot(target, cx);
+    }
+
+    /// Drop the scene's still and any still on its way: the page starts
+    /// over (another scene, a new page) or goes.
+    fn forget_ciel_still(&mut self, window: &mut Window) {
+        if let Some(old) = self.ciel.still.take() {
+            let _ = window.drop_image(old);
+        }
+        self.ciel.load += 1;
+        self.ciel.loaded_at = None;
+        self.ciel.still_at = None;
+        self.ciel.taking = false;
+    }
+
+    /// Ask the page for its still when one is due ([`still_due`]): only
+    /// while it runs and shows, uncovered.
+    fn take_ciel_still(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((surface, _)) = self.ciel.surface.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let page = surface.read(cx);
+        if !page.is_running() {
+            self.ciel.loaded_at = None;
+            return;
+        }
+        let loaded_at = *self.ciel.loaded_at.get_or_insert(now);
+        let clock = StillClock {
+            visible: self.ciel.side.get().is_some() && !self.ciel.concealed && !page.is_covered(),
+            window_active: window.is_window_active(),
+            taking: self.ciel.taking,
+            since_load_ms: ms_since(loaded_at, now),
+            since_still_ms: self.ciel.still_at.map(|at| ms_since(at, now)),
+        };
+        if !still_due(clock) {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        let asked = page.screenshot(Box::new(move |png| {
+            let _ = tx.try_send(png);
+        }));
+        if !asked {
+            return;
+        }
+        self.ciel.taking = true;
+        self.ciel.still_at = Some(now);
+        let load = self.ciel.load;
+        cx.spawn_in(window, async move |this, cx| {
+            let timeout = cx.background_executor().timer(STILL_TIMEOUT);
+            let png = smol::future::or(async { rx.recv().await.ok() }, async {
+                timeout.await;
+                None
+            })
+            .await
+            .and_then(Result::ok);
+            let still = match png {
+                Some(png) => {
+                    cx.background_spawn(async move { crate::features::ciel::decode_still(&png) })
+                        .await
+                }
+                None => None,
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.keep_ciel_still(load, still, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Keep a still that came back for load `load`, if the page hasn't
+    /// started over since; it draws from the next frame the page is
+    /// covered.
+    fn keep_ciel_still(
+        &mut self,
+        load: u64,
+        still: Option<RenderImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if load != self.ciel.load {
+            return;
+        }
+        self.ciel.taking = false;
+        let Some(still) = still else {
+            return;
+        };
+        if let Some(old) = self.ciel.still.replace(Arc::new(still)) {
+            let _ = window.drop_image(old);
+        }
+        let covered = self.ciel.concealed
+            || self
+                .ciel
+                .surface
+                .as_ref()
+                .is_some_and(|(surface, _)| surface.read(cx).is_covered());
+        if covered {
+            cx.notify();
+        }
     }
 
     /// Follow the active tab's focused pane's alert signals: what changes
@@ -290,6 +438,8 @@ impl Workspace {
                 block: self.ciel.block.clone(),
                 composer: self.ciel.composer.clone(),
                 shown,
+                still: self.ciel.still.clone(),
+                concealed: self.ciel.concealed,
             };
             session.update(cx, |session, cx| session.set_ciel_slot(Some(slot), cx));
             self.ciel.lent = Some(session);
@@ -384,6 +534,9 @@ impl Workspace {
             .as_ref()
             .map(|(surface, _)| surface.clone());
         let concealed = self.ciel.concealed;
+        let still = surface.as_ref().and_then(|page| {
+            crate::features::ciel::still_layer(page, self.ciel.still.as_ref(), concealed, cx)
+        });
         let cards = self.floating_card_geometry(cx);
         let cover = surface.clone();
         let id = match at {
@@ -427,6 +580,8 @@ impl Workspace {
                             .absolute()
                             .inset_0(),
                         )
+                        // Under what covers the page, in its place.
+                        .children(still)
                         .children(surface),
                 )
                 .into_any_element(),
@@ -460,6 +615,17 @@ impl Workspace {
     #[cfg(test)]
     pub(in super::super) fn ciel_page(&self) -> Option<(Entity<WebSurface>, Scene)> {
         self.ciel.surface.clone()
+    }
+
+    /// A still of the scene showing, as if it was just taken.
+    #[cfg(test)]
+    pub(in super::super) fn set_ciel_still(&mut self, still: RenderImage) {
+        self.ciel.still = Some(Arc::new(still));
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn has_ciel_still(&self) -> bool {
+        self.ciel.still.is_some()
     }
 
     /// The room above the block, as if measured where the choice puts it.
@@ -959,6 +1125,132 @@ mod tests {
         assert!(cx.debug_bounds("todo-panel").is_none());
         assert!(cx.debug_bounds(PANEL).is_none());
         workspace.read_with(&cx, |ws, _| assert!(ws.ciel_page().is_none()));
+    }
+
+    /// A still of the scene: a 2 × 2 picture, half transparent.
+    fn still() -> gpui_kit::RenderImage {
+        let mut picture = image::RgbaImage::new(2, 2);
+        picture.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(picture)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        crate::features::ciel::decode_still(png.get_ref()).unwrap()
+    }
+
+    const STILL: &str = crate::features::ciel::STILL_SELECTOR;
+
+    /// Cover the window with a toast, as anything that covers it does.
+    fn cover(cx: &mut VisualTestContext) {
+        use gpui_kit::component::WindowExt as _;
+        cx.update(|window, cx| {
+            window.push_notification(
+                gpui_kit::component::notification::Notification::info("covered"),
+                cx,
+            );
+        });
+    }
+
+    /// `inner` lies within `outer`.
+    fn within(inner: Bounds<gpui_kit::Pixels>, outer: Bounds<gpui_kit::Pixels>) -> bool {
+        inner.left() >= outer.left()
+            && inner.right() <= outer.right()
+            && inner.top() >= outer.top()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    #[gpui::test]
+    fn a_covered_block_draws_the_scenes_still_in_its_place(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx) = drawn(cx, &folder, Placement::Left);
+        assert!(cx.debug_bounds(LEFT).is_some());
+        assert!(cx.debug_bounds(STILL).is_none(), "no still yet");
+
+        // Covered with no still yet: an empty block, as before.
+        cover(&mut cx);
+        redraw(&mut cx);
+        let (page, _) = workspace.read_with(&cx, |ws, _| ws.ciel_page().unwrap());
+        page.read_with(&cx, |page, _| assert!(page.is_covered()));
+        assert!(cx.debug_bounds(LEFT).is_some(), "the block keeps its place");
+        assert!(cx.debug_bounds(STILL).is_none());
+
+        // With a still: drawn where the page was, under the toast.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.set_ciel_still(still());
+            cx.notify();
+        });
+        redraw(&mut cx);
+        let block = cx.debug_bounds(LEFT).unwrap();
+        let drawn = cx.debug_bounds(STILL).expect("the still while covered");
+        assert!(within(drawn, block), "{drawn:?} inside {block:?}");
+    }
+
+    #[gpui::test]
+    fn an_uncovered_block_shows_its_page_and_no_still(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx) = drawn(cx, &folder, Placement::Right);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.set_ciel_still(still());
+            cx.notify();
+        });
+        redraw(&mut cx);
+        assert!(cx.debug_bounds(RIGHT).is_some());
+        let (page, _) = workspace.read_with(&cx, |ws, _| ws.ciel_page().unwrap());
+        page.read_with(&cx, |page, _| assert!(!page.is_covered()));
+        assert!(cx.debug_bounds(STILL).is_none(), "the live page shows");
+
+        cover(&mut cx);
+        redraw(&mut cx);
+        let block = cx.debug_bounds(RIGHT).unwrap();
+        let drawn = cx.debug_bounds(STILL).expect("the still while covered");
+        assert!(within(drawn, block), "{drawn:?} inside {block:?}");
+    }
+
+    #[gpui::test]
+    fn the_task_panels_block_draws_the_still_while_covered(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx, _session) = drawn_agent(cx, &folder, Placement::Panel, 1280.);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.set_ciel_still(still());
+            cx.notify();
+        });
+        redraw_more(&mut cx);
+        assert!(cx.debug_bounds(PANEL).is_some());
+        assert!(cx.debug_bounds(STILL).is_none(), "the live page shows");
+
+        cover(&mut cx);
+        redraw_more(&mut cx);
+        let block = cx.debug_bounds(PANEL).expect("the block keeps its place");
+        let drawn = cx.debug_bounds(STILL).expect("the still while covered");
+        assert!(within(drawn, block), "{drawn:?} inside {block:?}");
+    }
+
+    #[gpui::test]
+    fn the_still_goes_with_its_scene_and_with_the_page(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            crate::features::ciel::set_for_test(Placement::Left, cx);
+            let pane = file_tab(ws, "a.txt", window, cx);
+            ws.set_ciel_room(room(800.), cx);
+            ws.sync_ciel(true, false, window, cx);
+            ws.set_ciel_still(still());
+
+            // The same scene, covered or not: it stays.
+            ws.sync_ciel(true, true, window, cx);
+            ws.sync_ciel(true, false, window, cx);
+            assert!(ws.has_ciel_still());
+
+            // Another scene: the last one's still goes.
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
+            ws.sync_ciel(true, true, window, cx);
+            assert!(!ws.has_ciel_still(), "a still of another scene");
+
+            // Hidden: the page and its still go.
+            ws.set_ciel_still(still());
+            ws.sync_ciel(false, false, window, cx);
+            assert!(ws.ciel_page().is_none());
+            assert!(!ws.has_ciel_still());
+        });
     }
 
     #[gpui::test]
