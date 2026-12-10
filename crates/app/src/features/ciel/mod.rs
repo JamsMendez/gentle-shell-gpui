@@ -43,7 +43,7 @@ use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, EntityId, Global,
     ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    RenderImage, Styled as _, Window, WindowId, canvas, div, img, rems,
+    RenderImage, StyleRefinement, Styled as _, Window, WindowId, canvas, div, img, rems,
 };
 
 use crate::features::browser::WebSurface;
@@ -76,7 +76,11 @@ impl IntoElement for ScenePage {
     fn into_element(self) -> AnyElement {
         match self {
             ScenePage::Web(page) => page.into_any_element(),
-            ScenePage::Native(scene) => scene.into_any_element(),
+            // Cached: the window's other redraws reuse its last frame, so
+            // it only draws anew when it asks to (or the window refreshes).
+            ScenePage::Native(scene) => AnyView::from(scene)
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
         }
     }
 }

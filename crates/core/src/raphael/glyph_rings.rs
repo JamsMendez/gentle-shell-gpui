@@ -586,16 +586,9 @@ fn draw_ring(builder: &mut FrameBuilder, ring: &GlyphRing, rotation: f64) {
         if polygons.is_empty() {
             continue;
         }
-        let placed: Vec<Vec<ScenePoint>> = polygons
-            .iter()
-            .map(|polygon| {
-                polygon
-                    .iter()
-                    .map(|&(x, y)| (cx + x * cos - y * sin, cy + x * sin + y * cos))
-                    .collect()
-            })
-            .collect();
-        builder.polygons(color, alpha, &placed);
+        builder.polygons_placed(color, alpha, polygons, |(x, y)| {
+            (cx + x * cos - y * sin, cy + x * sin + y * cos)
+        });
     }
 }
 

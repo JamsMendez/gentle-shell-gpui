@@ -10,37 +10,57 @@
 //!   nonzero rule so overlaps fill once. The glyph rings only turn from
 //!   frame to frame, so a batch is tessellated once and its triangles are
 //!   turned while it stays the same turned shape ([`rigid_turn`]);
-//! - polylines and segments: stroked paths (lines of one 8-bit alpha step
-//!   share a path); GPUI's stroker has butt caps and miter joins only, so
-//!   round caps are half discs added to the path ([`round_cap`]) and joins
-//!   stay mitered (the scene's turns are shallow);
+//! - polylines: stroked paths; GPUI's stroker has butt caps and miter
+//!   joins only, so round caps are half discs added to the path
+//!   ([`round_cap`]) and joins stay mitered (the scene's turns are
+//!   shallow);
+//! - segments: two triangles each ([`segment_quad`], what the stroker
+//!   would make), lines of one 8-bit alpha step sharing a path, with round
+//!   caps as above;
+//! - a polygon batch or polyline that has kept its shape, only turning,
+//!   for [`MASK_AFTER`] frames (the glyph rings and their delimiters) is
+//!   baked as an alpha mask instead (an SVG GPUI rasterizes once into its
+//!   atlas, [`turning_mask`]) and drawn as one turned sprite: path vertices
+//!   are GPUI's main cost per frame, and the rings have tens of thousands;
 //! - stamps: images baked by [`raster::bake`], cached by id, each painted
 //!   in an element of its own at the stamp's alpha (GPUI applies alpha to an
 //!   image only as an element's opacity). The nebula changes every 100 ms
 //!   and is baked off the UI thread while the last one keeps drawing.
 //!
-//! It draws at 30 frames per second on the scene's clock while the block
-//! is drawn (none with reduced motion); a block that isn't drawn asks for
-//! no frames.
+//! Frames follow the display's refresh, at most [`RAPHAEL_FPS`] a second
+//! ([`RaphaelPacer`] skips refreshes of a faster display), and show the
+//! scene at the time elapsed since it started, so it moves at the same
+//! speed at any frame rate. It moves while the block is drawn and the
+//! window lets motion run (in front, or behind with Animate in the
+//! background: `backdrop::window_lets_move`), and not with reduced motion;
+//! otherwise it holds its last frame. A block that isn't drawn asks for no
+//! frames. The view is cached where it is placed (`ScenePage`), so the
+//! window's other redraws reuse its last frame.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gentle_core::ciel::{
-    PaintRun, alpha_step, nebula_to_bake, paint_runs, raphael_frame_wait_ms, rigid_turn, round_cap,
+    MaskInk, PaintRun, RaphaelPacer, TurningMask, alpha_step, device_snap, nebula_to_bake,
+    paint_runs, rigid_turn, round_cap, segment_quad, turning_mask,
 };
 use gentle_core::raphael::Scene;
 use gentle_core::raphael::frame::{Frame, ImageId, Op, Point as At, Rgb, Segment};
 use gentle_core::raphael::raster::{self, Bitmap};
 use gpui_kit::{
-    AnyElement, Bounds, Context, Corners, FillOptions, FillRule, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Path, PathBuilder, PathStyle, Pixels, Point, Render,
-    RenderImage, Rgba, Styled as _, Task, Window, canvas, div, fill, point, px, size,
+    AnyElement, App, Bounds, Context, Corners, FillOptions, FillRule, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Path, PathBuilder, PathStyle, Pixels,
+    Point, Radians, Render, RenderImage, Rgba, ScaledPixels, SharedString, Styled as _, Task,
+    TransformationMatrix, Window, canvas, div, fill, point, px, size,
 };
+
+#[cfg(doc)]
+use gentle_core::ciel::RAPHAEL_FPS;
 
 /// The debug selector of the native scene, where it draws.
 pub const SELECTOR: &str = "ciel-raphael-scene";
@@ -54,6 +74,11 @@ const IMAGE_CACHE_MAX: usize = 64;
 /// shape turned: past it, the ring is tessellated again.
 const TURN_TOLERANCE: f32 = 0.01;
 
+/// Frames a polygon batch or polyline keeps its shape (only turning)
+/// before it draws from a baked mask: a shape that keeps changing, as while a resize is
+/// dragged, stays triangles and bakes nothing.
+const MASK_AFTER: u32 = 30;
+
 /// A solid triangle's coverage coordinates in a GPUI path.
 const SOLID: (Point<f32>, Point<f32>, Point<f32>) = (point(0., 1.), point(0., 1.), point(0., 1.));
 
@@ -63,11 +88,49 @@ struct Cached {
     used: u64,
 }
 
-/// A polygon batch as last tessellated: its polygons then and the
-/// triangles that fill them once.
-struct Fill {
+/// A polygon batch or polyline as last seen: how it is inked, its shape
+/// then, and the triangles that fill a batch once (none for a line).
+struct Kept {
+    ink: MaskInk,
     reference: Vec<Vec<At>>,
     triangles: Vec<[At; 3]>,
+    /// Frames in a row it has been the reference turned.
+    held: u32,
+    /// The reference baked as a mask, and where for: the frame origin's
+    /// rest past whole device pixels ([`device_snap`]) and the scale.
+    mask: Option<(Mask, (f32, f32, f32))>,
+}
+
+impl Kept {
+    fn new(shapes: &[Vec<At>], ink: MaskInk) -> Self {
+        Self {
+            ink,
+            reference: shapes.to_vec(),
+            triangles: if ink == MaskInk::Fill {
+                tessellate(shapes)
+            } else {
+                Vec::new()
+            },
+            held: 0,
+            mask: None,
+        }
+    }
+}
+
+/// A [`TurningMask`] and its key in GPUI's atlas: a digest of the SVG, so
+/// the same shape baked again finds the tile already rasterized.
+struct Mask {
+    shape: TurningMask,
+    key: SharedString,
+}
+
+impl Mask {
+    fn new(shape: TurningMask) -> Self {
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        shape.svg.hash(&mut digest);
+        let key = format!("ciel-raphael-mask-{:016x}", digest.finish()).into();
+        Self { shape, key }
+    }
 }
 
 /// The native scene in the Companion block.
@@ -84,10 +147,13 @@ pub struct RaphaelView {
     nebula: Option<(ImageId, Arc<RenderImage>)>,
     /// The nebula being baked off the UI thread.
     baking: Option<(ImageId, Task<()>)>,
-    /// The frame's polygon batches as last tessellated, in frame order.
-    fills: Rc<RefCell<Vec<Option<Fill>>>>,
-    /// The next frame, on its way.
-    next: Option<Task<()>>,
+    /// The frame's polygon batches and polylines as last seen, in frame
+    /// order.
+    kept: Rc<RefCell<Vec<Option<Kept>>>>,
+    /// Decides which refreshes of the display paint a new frame.
+    pacer: RaphaelPacer,
+    /// The display's next refresh will ask the pacer.
+    asked: bool,
 }
 
 impl Default for RaphaelView {
@@ -106,15 +172,15 @@ impl RaphaelView {
             images: HashMap::new(),
             nebula: None,
             baking: None,
-            fills: Rc::default(),
-            next: None,
+            kept: Rc::default(),
+            pacer: RaphaelPacer::default(),
+            asked: false,
         }
     }
 
-    /// Drop every image from GPUI's atlas and stop asking for frames: the
-    /// block goes.
+    /// Drop every image from GPUI's atlas: the block goes (and with it the
+    /// view, so a refresh already asked for finds nothing to draw).
     pub fn release(&mut self, window: &mut Window) {
-        self.next = None;
         self.baking = None;
         for (_, cached) in self.images.drain() {
             let _ = window.drop_image(cached.image);
@@ -122,7 +188,7 @@ impl RaphaelView {
         if let Some((_, nebula)) = self.nebula.take() {
             let _ = window.drop_image(nebula);
         }
-        self.fills.borrow_mut().clear();
+        self.kept.borrow_mut().clear();
     }
 
     /// The picture a stamp of `id` draws, if there is one yet. A missing
@@ -193,7 +259,10 @@ impl RaphaelView {
         if let Some((_, old)) = self.nebula.replace((id, Arc::new(image))) {
             let _ = window.drop_image(old);
         }
-        cx.notify();
+        // A frame already asked for shows it; else it draws now.
+        if !self.asked {
+            cx.notify();
+        }
     }
 
     /// Past [`IMAGE_CACHE_MAX`], the least recently drawn images leave the
@@ -215,26 +284,41 @@ impl RaphaelView {
         }
     }
 
-    /// Ask for the next frame on the scene's 30 fps clock; none with
-    /// reduced motion. Only a drawn block asks, so a hidden one stops.
+    /// Milliseconds since the scene started: its clock.
+    fn elapsed_ms(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.
+    }
+
+    /// Have the display's next refresh ask whether a new frame is due
+    /// ([`RaphaelPacer`]); asking again before it comes changes nothing.
     #[track_caller]
-    fn schedule(&mut self, elapsed_ms: f64, cx: &mut Context<Self>) {
-        if cx.reduce_motion() {
-            self.next = None;
+    fn ask_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asked {
             return;
         }
+        self.asked = true;
         crate::shared::diagnostics::frame_at(std::panic::Location::caller());
-        let wait = Duration::from_secs_f64(raphael_frame_wait_ms(elapsed_ms) / 1000.);
-        self.next = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        }));
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |view, cx| view.refreshed(window, cx));
+        });
+    }
+
+    /// The display refreshed: draw a new frame when one is due, else wait
+    /// for the next refresh.
+    fn refreshed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asked = false;
+        if self.pacer.paint_at(self.elapsed_ms()) {
+            cx.notify();
+        } else {
+            self.ask_refresh(window, cx);
+        }
     }
 }
 
 impl Render for RaphaelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.;
+        let elapsed_ms = self.elapsed_ms();
         // Until the block is laid out once, an empty frame (0 x 0).
         let (width, height) = self.size.get().unwrap_or((0., 0.));
         let frame = Rc::new(self.scene.frame(elapsed_ms, width, height));
@@ -259,17 +343,18 @@ impl Render for RaphaelView {
                 .absolute()
                 .inset_0(),
             );
-        // The polygon batches before each run, so each run knows its fills.
-        let mut fills_before = 0;
+        // The polygon batches and polylines before each run, so each run
+        // knows what it kept.
+        let mut kept_before = 0;
         for run in paint_runs(&frame.ops) {
             let element = match run {
                 PaintRun::Shapes(range) => {
-                    let first_fill = fills_before;
-                    fills_before += frame.ops[range.clone()]
+                    let first_kept = kept_before;
+                    kept_before += frame.ops[range.clone()]
                         .iter()
-                        .filter(|op| matches!(op, Op::Polygons { .. }))
+                        .filter(|op| matches!(op, Op::Polygons { .. } | Op::Polyline { .. }))
                         .count();
-                    shapes_element(frame.clone(), range, first_fill, self.fills.clone())
+                    shapes_element(frame.clone(), range, first_kept, self.kept.clone())
                 }
                 PaintRun::Stamp(at) => {
                     let Op::Stamp {
@@ -290,7 +375,9 @@ impl Render for RaphaelView {
             scene = scene.child(element);
         }
         self.evict(window);
-        self.schedule(elapsed_ms, cx);
+        if !cx.reduce_motion() && crate::shared::backdrop::window_lets_move(window, cx) {
+            self.ask_refresh(window, cx);
+        }
         scene
     }
 }
@@ -299,13 +386,13 @@ impl Render for RaphaelView {
 fn shapes_element(
     frame: Rc<Frame>,
     range: Range<usize>,
-    first_fill: usize,
-    fills: Rc<RefCell<Vec<Option<Fill>>>>,
+    first_kept: usize,
+    kept: Rc<RefCell<Vec<Option<Kept>>>>,
 ) -> AnyElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
-            paint_shapes(&frame, range.clone(), first_fill, bounds, &fills, window)
+        move |bounds, _, window, cx| {
+            paint_shapes(&frame, range.clone(), first_kept, bounds, &kept, window, cx)
         },
     )
     .absolute()
@@ -357,10 +444,11 @@ fn color(color: Rgb, alpha: f32) -> Hsla {
 fn paint_shapes(
     frame: &Frame,
     range: Range<usize>,
-    first_fill: usize,
+    first_kept: usize,
     bounds: Bounds<Pixels>,
-    fills: &RefCell<Vec<Option<Fill>>>,
+    kept: &RefCell<Vec<Option<Kept>>>,
     window: &mut Window,
+    cx: &App,
 ) {
     let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let at = |p: At| point(px(ox + p.x), px(oy + p.y));
@@ -368,7 +456,7 @@ fn paint_shapes(
         x: frame.width / 2.,
         y: frame.height / 2.,
     };
-    let mut fill_index = first_fill;
+    let mut kept_index = first_kept;
     for op in &frame.ops[range] {
         window.paint_layer(bounds, |window| match op {
             Op::Circles {
@@ -392,11 +480,26 @@ fn paint_shapes(
                 alpha,
                 polygons,
             } => {
-                let triangles =
-                    fill_triangles(&mut fills.borrow_mut(), fill_index, polygons, centre);
-                fill_index += 1;
-                if let Some(path) = triangle_path(&triangles, at) {
-                    window.paint_path(path, color(*rgb, *alpha));
+                let mut kept = kept.borrow_mut();
+                let (shape, turn) = keep(&mut kept, kept_index, polygons, MaskInk::Fill, centre);
+                kept_index += 1;
+                let paint = color(*rgb, *alpha);
+                if let Some(turn) = turn
+                    && shape.held >= MASK_AFTER
+                    && paint_mask(shape, turn, centre, (ox, oy), paint, window, cx)
+                {
+                    return;
+                }
+                let turned_now;
+                let triangles = match turn {
+                    Some(turn) => {
+                        turned_now = turned(&shape.triangles, turn, centre);
+                        &turned_now
+                    }
+                    None => &shape.triangles,
+                };
+                if let Some(path) = triangle_path(triangles, at) {
+                    window.paint_path(path, paint);
                 }
             }
             Op::Polyline {
@@ -406,6 +509,21 @@ fn paint_shapes(
                 closed,
                 points,
             } => {
+                let paint = color(*rgb, *alpha);
+                let ink = MaskInk::Stroke {
+                    width: *width,
+                    closed: *closed,
+                };
+                let mut kept = kept.borrow_mut();
+                let line = std::slice::from_ref(points);
+                let (shape, turn) = keep(&mut kept, kept_index, line, ink, centre);
+                kept_index += 1;
+                if let Some(turn) = turn
+                    && shape.held >= MASK_AFTER
+                    && paint_mask(shape, turn, centre, (ox, oy), paint, window, cx)
+                {
+                    return;
+                }
                 let [first, rest @ ..] = points.as_slice() else {
                     return;
                 };
@@ -426,7 +544,7 @@ fn paint_shapes(
                     add_cap(&mut path, *last, before_last, *width, at);
                 }
                 if !path.vertices.is_empty() {
-                    window.paint_path(path, color(*rgb, *alpha));
+                    window.paint_path(path, paint);
                 }
             }
             Op::Segments {
@@ -442,14 +560,18 @@ fn paint_shapes(
                     }
                 }
                 for (step, lines) in steps {
-                    let mut builder = PathBuilder::stroke(px(*width));
-                    for line in &lines {
-                        builder.move_to(at(line.from));
-                        builder.line_to(at(line.to));
-                    }
-                    let Ok(mut path) = builder.build() else {
+                    let Some(first) = lines.first() else {
                         continue;
                     };
+                    let mut path = Path::new(at(first.from));
+                    for line in &lines {
+                        for [a, b, c] in segment_quad(line.from, line.to, *width)
+                            .into_iter()
+                            .flatten()
+                        {
+                            path.push_triangle((at(a), at(b), at(c)), SOLID);
+                        }
+                    }
                     for line in &lines {
                         if line.round_from {
                             add_cap(&mut path, line.from, line.to, *width, at);
@@ -486,40 +608,99 @@ fn add_cap(
     }
 }
 
-/// The triangles that fill batch `index` (`polygons`, nonzero, overlaps
-/// once): its last tessellation turned when it is the same shape turned
-/// about `centre`, else a new tessellation, kept for the next frames.
-fn fill_triangles(
-    fills: &mut Vec<Option<Fill>>,
+/// Shape `index` of the frame's polygon batches and polylines, inked by
+/// `ink`: kept, with the turn that carries its reference onto `shapes`
+/// about `centre` as `(sin, cos)`, when `shapes` is that shape turned; else
+/// kept anew (a batch tessellated), with no turn.
+fn keep<'a>(
+    kept: &'a mut Vec<Option<Kept>>,
     index: usize,
-    polygons: &[Vec<At>],
+    shapes: &[Vec<At>],
+    ink: MaskInk,
     centre: At,
-) -> Vec<[At; 3]> {
-    if fills.len() <= index {
-        fills.resize_with(index + 1, || None);
+) -> (&'a mut Kept, Option<(f32, f32)>) {
+    if kept.len() <= index {
+        kept.resize_with(index + 1, || None);
     }
-    if let Some(fill) = &fills[index]
-        && let Some((sin, cos)) = rigid_turn(&fill.reference, polygons, centre, TURN_TOLERANCE)
-    {
-        let turn = |q: At| {
-            let (dx, dy) = (q.x - centre.x, q.y - centre.y);
-            At {
-                x: centre.x + dx * cos - dy * sin,
-                y: centre.y + dx * sin + dy * cos,
-            }
-        };
-        return fill
-            .triangles
-            .iter()
-            .map(|triangle| triangle.map(turn))
-            .collect();
+    let slot = &mut kept[index];
+    let turn = slot
+        .as_ref()
+        .filter(|shape| shape.ink == ink)
+        .and_then(|shape| rigid_turn(&shape.reference, shapes, centre, TURN_TOLERANCE));
+    if turn.is_none() {
+        *slot = Some(Kept::new(shapes, ink));
     }
-    let triangles = tessellate(polygons);
-    fills[index] = Some(Fill {
-        reference: polygons.to_vec(),
-        triangles: triangles.clone(),
-    });
+    let shape = slot.get_or_insert_with(|| Kept::new(shapes, ink));
+    if turn.is_some() {
+        shape.held = shape.held.saturating_add(1);
+    }
+    (shape, turn)
+}
+
+/// `triangles` turned by `(sin, cos)` about `centre`.
+fn turned(triangles: &[[At; 3]], (sin, cos): (f32, f32), centre: At) -> Vec<[At; 3]> {
+    let turn = |q: At| {
+        let (dx, dy) = (q.x - centre.x, q.y - centre.y);
+        At {
+            x: centre.x + dx * cos - dy * sin,
+            y: centre.y + dx * sin + dy * cos,
+        }
+    };
     triangles
+        .iter()
+        .map(|triangle| triangle.map(turn))
+        .collect()
+}
+
+/// Paint `shape`'s reference turned by `(sin, cos)` about `centre` from
+/// its baked mask, baking it first for a frame at `origin` (window pixels)
+/// whose rest past whole device pixels or scale changed. The mask is a
+/// monochrome sprite in `paint`. False when there is no mask to draw: the
+/// caller draws the shape's path instead.
+fn paint_mask(
+    shape: &mut Kept,
+    (sin, cos): (f32, f32),
+    centre: At,
+    origin: (f32, f32),
+    paint: Hsla,
+    window: &mut Window,
+    cx: &App,
+) -> bool {
+    let scale = window.scale_factor();
+    let (x0, rest_x) = device_snap(origin.0, scale);
+    let (y0, rest_y) = device_snap(origin.1, scale);
+    let placed = (rest_x, rest_y, scale);
+    if shape.mask.as_ref().is_none_or(|(_, at)| *at != placed) {
+        shape.mask = turning_mask(&shape.reference, shape.ink, centre, (rest_x, rest_y), scale)
+            .map(|baked| (Mask::new(baked), placed));
+    }
+    let Some((mask, _)) = &shape.mask else {
+        return false;
+    };
+    let shape = &mask.shape;
+    let bounds = Bounds::new(
+        point(px((x0 + shape.left) / scale), px((y0 + shape.top) / scale)),
+        size(px(shape.side / scale), px(shape.side / scale)),
+    );
+    // About the centre as the mask has it, in device pixels.
+    let (pivot_x, pivot_y) = (
+        x0 + rest_x + centre.x * scale,
+        y0 + rest_y + centre.y * scale,
+    );
+    let turn = TransformationMatrix::unit()
+        .translate(point(ScaledPixels(pivot_x), ScaledPixels(pivot_y)))
+        .rotate(Radians(sin.atan2(cos)))
+        .translate(point(ScaledPixels(-pivot_x), ScaledPixels(-pivot_y)));
+    window
+        .paint_svg(
+            bounds,
+            mask.key.clone(),
+            Some(shape.svg.as_bytes()),
+            turn,
+            paint,
+            cx,
+        )
+        .is_ok()
 }
 
 /// The triangles that fill `polygons` once where they overlap (nonzero, as
@@ -653,37 +834,48 @@ mod tests {
             At { x: 70., y: 50. },
             At { x: 70., y: 60. },
         ]];
-        let mut fills = Vec::new();
-        let first = fill_triangles(&mut fills, 1, &batch, centre);
-        assert_eq!(fills.len(), 2);
+        let mut kept = Vec::new();
+        let (shape, turn) = keep(&mut kept, 1, &batch, MaskInk::Fill, centre);
+        assert!(turn.is_none());
+        assert_eq!(shape.held, 0);
+        let first = shape.triangles.clone();
         assert_eq!(first.len(), 1);
+        assert_eq!(kept.len(), 2);
         // A quarter turn: the kept triangles, turned.
-        let turned: Vec<Vec<At>> = vec![
-            batch[0]
-                .iter()
-                .map(|p| At {
-                    x: centre.x - (p.y - centre.y),
-                    y: centre.y + (p.x - centre.x),
-                })
-                .collect(),
-        ];
-        let again = fill_triangles(&mut fills, 1, &turned, centre);
-        let reference = &fills[1].as_ref().unwrap().reference;
-        assert_eq!(reference, &batch, "the reference stays the first shape");
+        let quarter = |p: &At| At {
+            x: centre.x - (p.y - centre.y),
+            y: centre.y + (p.x - centre.x),
+        };
+        let turned_batch: Vec<Vec<At>> = vec![batch[0].iter().map(quarter).collect()];
+        let (shape, turn) = keep(&mut kept, 1, &turned_batch, MaskInk::Fill, centre);
+        let turn = turn.expect("the same shape turned");
+        assert_eq!(
+            shape.reference, batch,
+            "the reference stays the first shape"
+        );
+        assert_eq!(shape.held, 1);
+        let again = turned(&shape.triangles, turn, centre);
         for (p, q) in again[0].iter().zip(&first[0]) {
-            let expected = At {
-                x: centre.x - (q.y - centre.y),
-                y: centre.y + (q.x - centre.x),
-            };
+            let expected = quarter(q);
             assert!((p.x - expected.x).abs() < 1e-3 && (p.y - expected.y).abs() < 1e-3);
         }
-        // Another shape: tessellated anew.
+        // Another shape: tessellated anew, and held from scratch.
         let other = vec![vec![
             At { x: 0., y: 0. },
             At { x: 5., y: 0. },
             At { x: 0., y: 5. },
         ]];
-        fill_triangles(&mut fills, 1, &other, centre);
-        assert_eq!(fills[1].as_ref().unwrap().reference, other);
+        let (shape, turn) = keep(&mut kept, 1, &other, MaskInk::Fill, centre);
+        assert!(turn.is_none());
+        assert_eq!(shape.reference, other);
+        assert_eq!(shape.held, 0);
+        // The same points as a line: another shape, with no fill.
+        let line = MaskInk::Stroke {
+            width: 1.,
+            closed: true,
+        };
+        let (shape, turn) = keep(&mut kept, 1, &other, line, centre);
+        assert!(turn.is_none());
+        assert!(shape.triangles.is_empty());
     }
 }

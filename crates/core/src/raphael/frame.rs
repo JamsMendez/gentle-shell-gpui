@@ -254,22 +254,45 @@ impl FrameBuilder {
 
     /// Filled polygons; the batch alpha takes the fade at its farthest vertex.
     pub fn polygons(&mut self, color: Rgb, alpha: f64, polygons: &[Vec<ScenePoint>]) {
-        let screen: Vec<Vec<ScenePoint>> = polygons
+        self.polygons_placed(color, alpha, polygons, |p| p);
+    }
+
+    /// [`Self::polygons`] of `polygons` each moved by `place` (scene point
+    /// to scene point) first, without a placed copy of the batch.
+    pub fn polygons_placed(
+        &mut self,
+        color: Rgb,
+        alpha: f64,
+        polygons: &[Vec<ScenePoint>],
+        place: impl Fn(ScenePoint) -> ScenePoint,
+    ) {
+        let (cx, cy) = self.centre();
+        let mut farthest = None;
+        let screen: Vec<Vec<Point>> = polygons
             .iter()
-            .map(|polygon| polygon.iter().map(|p| self.to_screen(*p)).collect())
+            .map(|polygon| {
+                polygon
+                    .iter()
+                    .map(|p| {
+                        let screen = self.to_screen(place(*p));
+                        let distance = (screen.0 - cx).hypot(screen.1 - cy);
+                        farthest = Some(f64::max(farthest.unwrap_or(0.0), distance));
+                        point(screen)
+                    })
+                    .collect()
+            })
             .collect();
-        let all: Vec<ScenePoint> = screen.iter().flatten().copied().collect();
-        let alpha = alpha * self.fade_at_farthest(&all);
-        if alpha <= 0.0 || all.is_empty() {
+        let Some(farthest) = farthest else {
+            return;
+        };
+        let alpha = alpha * edge_fade(farthest, self.min_side());
+        if alpha <= 0.0 {
             return;
         }
         self.ops.push(Op::Polygons {
             color,
             alpha: alpha as f32,
-            polygons: screen
-                .into_iter()
-                .map(|polygon| polygon.into_iter().map(point).collect())
-                .collect(),
+            polygons: screen,
         });
     }
 

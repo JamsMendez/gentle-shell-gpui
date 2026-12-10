@@ -188,6 +188,25 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_shows_the_scene_at_its_time_however_many_frames_came_before() {
+        // The painter paints at the display's rate: a frame depends on the
+        // elapsed time only, never on how many frames were painted.
+        let busy = Scene::new();
+        for i in 0..120 {
+            busy.frame(f64::from(i) * 1000. / 60., 240.0, 240.0);
+        }
+        let fresh = Scene::new();
+        assert_eq!(
+            busy.frame(4321.5, 240.0, 240.0),
+            fresh.frame(4321.5, 240.0, 240.0)
+        );
+        assert_ne!(
+            fresh.frame(4321.5, 240.0, 240.0),
+            fresh.frame(4321.5 + 1000. / 60., 240.0, 240.0)
+        );
+    }
+
+    #[test]
     fn a_frame_paints_the_layers_in_design_order() {
         let frame = Scene::new().frame(12345.678, 240.0, 240.0);
         let mut order: Vec<&str> = frame.ops.iter().map(label).collect();

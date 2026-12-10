@@ -488,24 +488,35 @@ pub fn still_due(clock: StillClock) -> bool {
     }
 }
 
-/// Frames per second of the native Raphael scene.
-pub const RAPHAEL_FPS: f64 = 30.;
+/// Frames per second the native Raphael scene paints at most.
+pub const RAPHAEL_FPS: f64 = 60.;
 
-/// The shortest wait for the next native frame: a tick closer than this
-/// is skipped for the one after, so a late frame doesn't draw twice.
-pub const RAPHAEL_MIN_WAIT_MS: f64 = 8.;
+/// Paces the native Raphael scene on the display's refresh: every refresh
+/// asks [`RaphaelPacer::paint_at`] whether it paints a new frame, so the
+/// scene keeps to [`RAPHAEL_FPS`] on a faster display and to the display's
+/// own rate on a slower one. The scene's clock is not the pacer's: frames
+/// show the scene at the time they paint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RaphaelPacer {
+    /// When the next frame is due, in milliseconds on the caller's clock.
+    due_ms: Option<f64>,
+}
 
-/// Milliseconds from `elapsed_ms` of scene time to the native scene's
-/// next frame: the next tick of [`RAPHAEL_FPS`], so frames keep to the
-/// scene clock however long each took to draw.
-pub fn raphael_frame_wait_ms(elapsed_ms: f64) -> f64 {
-    let tick = 1000. / RAPHAEL_FPS;
-    let elapsed = elapsed_ms.max(0.);
-    let wait = tick - elapsed % tick;
-    if wait < RAPHAEL_MIN_WAIT_MS {
-        wait + tick
-    } else {
-        wait
+impl RaphaelPacer {
+    /// Whether the refresh at `now_ms` paints a new frame. Frames fall
+    /// due every 1/[`RAPHAEL_FPS`] of a second; a refresh up to a quarter of
+    /// that early paints the frame due (so a 60 Hz display's jitter skips
+    /// none), and one later than a quarter starts the cadence over from
+    /// itself instead of painting the missed frames.
+    pub fn paint_at(&mut self, now_ms: f64) -> bool {
+        let interval = 1000. / RAPHAEL_FPS;
+        let slack = interval / 4.;
+        self.due_ms = match self.due_ms {
+            Some(due) if now_ms + slack < due => return false,
+            Some(due) if now_ms - due <= slack => Some(due + interval),
+            _ => Some(now_ms + interval),
+        };
+        true
     }
 }
 
@@ -584,6 +595,98 @@ pub fn rigid_turn(
     fits.then_some((sin as f32, cos as f32))
 }
 
+/// A frame origin at `scale`, in device pixels, split for a
+/// [`TurningMask`]: the whole device pixel at or before it, and the rest,
+/// rounded to a quarter of a device pixel. A mask baked for one rest draws
+/// wherever the frame moves by whole device pixels.
+pub fn device_snap(origin: f32, scale: f32) -> (f32, f32) {
+    let at = (origin * scale * 4.).round() / 4.;
+    (at.floor(), at - at.floor())
+}
+
+/// A shape that only turns about a centre, baked once as an alpha mask
+/// (GPUI rasterizes the SVG once into its atlas) and drawn turned, instead
+/// of filling its triangles every frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurningMask {
+    /// The square the mask covers, from the frame origin's whole device
+    /// pixel ([`device_snap`]): its left and top edges and its side, in
+    /// whole device pixels.
+    pub left: f32,
+    pub top: f32,
+    pub side: f32,
+    /// The shape, filled nonzero, `side / scale` logical pixels across.
+    pub svg: String,
+}
+
+/// How a [`TurningMask`] inks its shape, as the painter would draw it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MaskInk {
+    /// Polygons filled with the nonzero rule as one path.
+    Fill,
+    /// One polyline stroked `width` wide with mitered joins (miter limit
+    /// 4, as GPUI's stroker), closed or with round caps.
+    Stroke { width: f32, closed: bool },
+}
+
+/// `shapes` (frame pixels) inked by `ink` as a [`TurningMask`], for a
+/// frame whose origin lies `rest` device pixels past a whole one at
+/// `scale`: a square on whole device pixels round `centre` that holds the
+/// shape at any turn. `None` when there is nothing to ink (no polygon of
+/// three points, no line of two).
+pub fn turning_mask(
+    shapes: &[Vec<crate::raphael::frame::Point>],
+    ink: MaskInk,
+    centre: crate::raphael::frame::Point,
+    rest: (f32, f32),
+    scale: f32,
+) -> Option<TurningMask> {
+    use std::fmt::Write as _;
+    let (least, margin, style) = match ink {
+        MaskInk::Fill => (3, 0., r#"fill-rule="nonzero""#.to_string()),
+        MaskInk::Stroke { width, closed } => (
+            2,
+            // A miter reaches at most its limit (4) times half the width.
+            2. * width,
+            format!(
+                r##"fill="none" stroke="#000" stroke-width="{width}" stroke-linejoin="miter" stroke-miterlimit="4" stroke-linecap="{}""##,
+                if closed { "butt" } else { "round" }
+            ),
+        ),
+    };
+    let close = !matches!(ink, MaskInk::Stroke { closed: false, .. });
+    let inked = || shapes.iter().filter(move |shape| shape.len() >= least);
+    let reach = inked()
+        .flatten()
+        .map(|q| (q.x - centre.x).hypot(q.y - centre.y))
+        .reduce(f32::max)?;
+    let (cx, cy) = (rest.0 + centre.x * scale, rest.1 + centre.y * scale);
+    // One device pixel of room for the edges' anti-aliasing.
+    let reach = (reach + margin) * scale + 1.;
+    let (left, top) = ((cx - reach).floor(), (cy - reach).floor());
+    let side = ((cx + reach).ceil() - left).max((cy + reach).ceil() - top);
+    let mut path = String::new();
+    for shape in inked() {
+        for (i, q) in shape.iter().enumerate() {
+            let x = (rest.0 + q.x * scale - left) / scale;
+            let y = (rest.1 + q.y * scale - top) / scale;
+            let _ = write!(path, "{}{x:.3} {y:.3}", if i == 0 { 'M' } else { 'L' });
+        }
+        if close {
+            path.push('Z');
+        }
+    }
+    let across = side / scale;
+    Some(TurningMask {
+        left,
+        top,
+        side,
+        svg: format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{across}" height="{across}" viewBox="0 0 {across} {across}"><path {style} d="{path}"/></svg>"#
+        ),
+    })
+}
+
 /// The triangles of a round cap of `radius` at a line's `end`, bulging
 /// along `outward` (away from the line, any length): a half disc fanned
 /// from `end`, wholly beyond the line's butt end, so the two never
@@ -611,6 +714,31 @@ pub fn round_cap(
         }
     };
     (0..slices).map(|i| [end, at(i), at(i + 1)]).collect()
+}
+
+/// The two triangles of a line from `from` to `to`, `width` wide with butt
+/// ends: what GPUI's stroker makes of it, without building a path. `None`
+/// for a line of no length or width.
+pub fn segment_quad(
+    from: crate::raphael::frame::Point,
+    to: crate::raphael::frame::Point,
+    width: f32,
+) -> Option<[[crate::raphael::frame::Point; 3]; 2]> {
+    use crate::raphael::frame::Point;
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let length = dx.hypot(dy);
+    if !(length > 0. && width > 0.) {
+        return None;
+    }
+    // Half the width across the line.
+    let (nx, ny) = (-dy / length * width / 2., dx / length * width / 2.);
+    let side = |q: Point, sign: f32| Point {
+        x: q.x + sign * nx,
+        y: q.y + sign * ny,
+    };
+    let (a, b) = (side(from, 1.), side(to, 1.));
+    let (c, d) = (side(to, -1.), side(from, -1.));
+    Some([[a, b, c], [a, c, d]])
 }
 
 /// A line's alpha as one of 256 steps (what an 8-bit target shows): lines
@@ -1567,15 +1695,156 @@ mod tests {
         assert!((a - b).abs() < 1e-6, "{a} != {b}");
     }
 
+    /// Frames `pacer` paints over `seconds` of a display refreshing at
+    /// `hz`, each refresh `jitter(i)` milliseconds off its slot.
+    fn paints(hz: f64, seconds: f64, jitter: impl Fn(usize) -> f64) -> Vec<f64> {
+        let mut pacer = RaphaelPacer::default();
+        let refreshes = (hz * seconds) as usize;
+        (0..refreshes)
+            .map(|i| i as f64 * 1000. / hz + jitter(i))
+            .filter(|&now| pacer.paint_at(now))
+            .collect()
+    }
+
     #[test]
-    fn native_frames_keep_to_the_thirty_fps_clock() {
-        let tick = 1000. / 30.;
-        close(raphael_frame_wait_ms(0.), tick);
-        close(raphael_frame_wait_ms(10.), tick - 10.);
-        close(raphael_frame_wait_ms(tick * 5. + 1.), tick - 1.);
-        // Too close to the next tick: the one after.
-        close(raphael_frame_wait_ms(30.), 2. * tick - 30.);
-        close(raphael_frame_wait_ms(-5.), tick);
+    fn a_fast_display_paints_about_sixty_frames_a_second() {
+        for hz in [120., 144., 165., 240., 360.] {
+            let painted = paints(hz, 10., |_| 0.).len();
+            assert!((590..=601).contains(&painted), "{hz} Hz: {painted} frames");
+        }
+    }
+
+    #[test]
+    fn frames_on_a_fast_display_are_never_closer_than_three_quarters_of_a_tick() {
+        let painted = paints(144., 10., |_| 0.);
+        let shortest = painted
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(f64::INFINITY, f64::min);
+        assert!(shortest >= 0.75 * 1000. / RAPHAEL_FPS, "{shortest} ms");
+    }
+
+    #[test]
+    fn a_sixty_hz_display_paints_every_refresh_despite_jitter() {
+        // Up to 3 ms early or late, in a fixed pattern.
+        let jitter = |i: usize| [0., 3., -3., 1.5, -2., 2.5][i % 6];
+        assert_eq!(paints(60., 10., jitter).len(), 600);
+        assert_eq!(paints(59.94, 10., |_| 0.).len(), 599);
+    }
+
+    #[test]
+    fn a_slow_display_paints_every_refresh() {
+        assert_eq!(paints(50., 10., |_| 0.).len(), 500);
+        assert_eq!(paints(30., 10., |_| 0.).len(), 300);
+        // 75 Hz: some refreshes are skipped, never more than 60 a second.
+        let painted = paints(75., 10., |_| 0.).len();
+        assert!((450..=600).contains(&painted), "{painted}");
+    }
+
+    #[test]
+    fn a_late_refresh_restarts_the_cadence_without_catching_up() {
+        let mut pacer = RaphaelPacer::default();
+        assert!(pacer.paint_at(0.));
+        // The UI thread stalls for 200 ms: one frame, then the cadence
+        // starts over from it instead of painting the missed ones.
+        assert!(pacer.paint_at(200.));
+        assert!(!pacer.paint_at(205.));
+        assert!(!pacer.paint_at(210.));
+        assert!(pacer.paint_at(200. + 1000. / RAPHAEL_FPS));
+    }
+
+    #[test]
+    fn a_frame_origin_snaps_to_whole_device_pixels_and_quarters() {
+        assert_eq!(device_snap(10.3, 1.), (10., 0.25));
+        assert_eq!(device_snap(10.9, 1.), (11., 0.));
+        assert_eq!(device_snap(7., 1.5), (10., 0.5));
+        assert_eq!(device_snap(4., 1.25), (5., 0.));
+    }
+
+    #[test]
+    fn a_turning_mask_covers_the_shape_at_any_turn_on_whole_device_pixels() {
+        let centre = p(50., 50.);
+        let triangle = vec![p(60., 50.), p(50., 70.), p(40., 50.)];
+        let mask =
+            turning_mask(&[triangle], MaskInk::Fill, centre, (0.25, 0.5), 1.5).expect("a mask");
+        // The centre lies at (75.25, 75.5) device pixels and the shape
+        // reaches 20 px (30 device pixels) from it, plus one for the edges.
+        assert_eq!((mask.left, mask.top, mask.side), (44., 44., 63.));
+        assert!(
+            mask.svg.starts_with(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="42" height="42" viewBox="0 0 42 42">"#
+            ),
+            "{}",
+            mask.svg
+        );
+        // Each vertex in the square's logical pixels: (0.25 + 60 * 1.5 -
+        // 44) / 1.5 across, (0.5 + 50 * 1.5 - 44) / 1.5 down.
+        assert!(
+            mask.svg.contains(
+                r#"<path fill-rule="nonzero" d="M30.833 21.000L20.833 41.000L10.833 21.000Z"/>"#
+            ),
+            "{}",
+            mask.svg
+        );
+    }
+
+    #[test]
+    fn no_polygon_makes_no_turning_mask() {
+        let centre = p(50., 50.);
+        assert_eq!(turning_mask(&[], MaskInk::Fill, centre, (0., 0.), 1.), None);
+        let line = vec![p(60., 50.), p(70., 50.)];
+        assert_eq!(
+            turning_mask(&[line], MaskInk::Fill, centre, (0., 0.), 1.),
+            None
+        );
+        let dot = vec![p(60., 50.)];
+        let open = MaskInk::Stroke {
+            width: 2.,
+            closed: false,
+        };
+        assert_eq!(turning_mask(&[dot], open, centre, (0., 0.), 1.), None);
+    }
+
+    #[test]
+    fn a_stroked_turning_mask_holds_the_line_and_its_miters() {
+        let centre = p(50., 50.);
+        let diamond = vec![p(60., 50.), p(50., 60.), p(40., 50.), p(50., 40.)];
+        let closed = MaskInk::Stroke {
+            width: 2.,
+            closed: true,
+        };
+        let mask = turning_mask(std::slice::from_ref(&diamond), closed, centre, (0., 0.), 1.)
+            .expect("a mask");
+        // 10 px out, plus a miter's reach (twice the width), plus one.
+        assert_eq!((mask.left, mask.top, mask.side), (35., 35., 30.));
+        assert!(
+            mask.svg.contains(
+                r##"<path fill="none" stroke="#000" stroke-width="2" stroke-linejoin="miter" stroke-miterlimit="4" stroke-linecap="butt" d="M25.000 15.000L15.000 25.000L5.000 15.000L15.000 5.000Z"/>"##
+            ),
+            "{}",
+            mask.svg
+        );
+        let open = MaskInk::Stroke {
+            width: 2.,
+            closed: false,
+        };
+        let mask = turning_mask(&[diamond], open, centre, (0., 0.), 1.).expect("a mask");
+        assert!(
+            mask.svg.contains(
+                r#"stroke-linecap="round" d="M25.000 15.000L15.000 25.000L5.000 15.000L15.000 5.000"/>"#
+            ),
+            "{}",
+            mask.svg
+        );
+    }
+
+    #[test]
+    fn a_segment_is_the_two_triangles_of_its_band() {
+        let [first, second] = segment_quad(p(0., 0.), p(10., 0.), 2.).expect("a band");
+        assert_eq!(first, [p(0., 1.), p(10., 1.), p(10., -1.)]);
+        assert_eq!(second, [p(0., 1.), p(10., -1.), p(0., -1.)]);
+        assert_eq!(segment_quad(p(3., 4.), p(3., 4.), 2.), None, "no length");
+        assert_eq!(segment_quad(p(0., 0.), p(10., 0.), 0.), None, "no width");
     }
 
     use crate::raphael::frame::{Circle, ImageId, Op, Point, Rgb};
