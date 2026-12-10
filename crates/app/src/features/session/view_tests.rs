@@ -1067,6 +1067,73 @@ fn unchanged_answer_reuses_segment_plan_on_redraw(cx: &mut TestAppContext) {
     }
 }
 
+/// The Ciel scene follows the turn and its tools, and each change reaches
+/// the window as `ChromeChanged` (the sidebar redraws from it).
+#[gpui::test]
+fn the_ciel_scene_follows_the_turn_and_its_tools(cx: &mut TestAppContext) {
+    use gentle_core::ciel::Scene;
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let seen = changes.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if let super::SessionEvent::ChromeChanged = event {
+                seen.set(seen.get() + 1);
+            }
+        })
+    });
+    assert_eq!(view.read_with(cx, |view, _| view.ciel_scene()), Scene::Idle);
+    let mut feed = |event: Value| {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        let before = changes.get();
+        view.update_in(cx, |view, window, cx| {
+            // Nothing new: the window hears nothing.
+            view.handle_batch(std::iter::empty(), window, cx);
+        });
+        assert_eq!(changes.get(), before);
+        view.read_with(cx, |view, _| view.ciel_scene())
+    };
+    assert_eq!(feed(json!({"type": "agent_start"})), Scene::Processing);
+    let before = changes.get();
+    assert_eq!(
+        feed(
+            json!({"type": "tool_execution_start", "toolCallId": "r1", "toolName": "read", "args": {"path": "a.rs"}})
+        ),
+        Scene::Explorer
+    );
+    assert_eq!(changes.get(), before + 1, "the scene alone changed");
+    assert_eq!(
+        feed(
+            json!({"type": "tool_execution_start", "toolCallId": "b1", "toolName": "bash", "args": {"command": "cargo test"}})
+        ),
+        Scene::Processing
+    );
+    assert_eq!(changes.get(), before + 2);
+    feed(json!({"type": "tool_execution_end", "toolCallId": "b1", "result": {"content": []}}));
+    feed(json!({"type": "tool_execution_end", "toolCallId": "r1", "result": {"content": []}}));
+    feed(json!({"type": "agent_end"}));
+    assert_eq!(
+        feed(json!({"type": "agent_settled", "aborted": false})),
+        Scene::Idle
+    );
+    // Still running a read when the backend exits: idle.
+    feed(json!({"type": "agent_start"}));
+    assert_eq!(
+        feed(
+            json!({"type": "tool_execution_start", "toolCallId": "r2", "toolName": "read", "args": {}})
+        ),
+        Scene::Explorer
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(Some(1))], window, cx);
+    });
+    assert_eq!(view.read_with(cx, |view, _| view.ciel_scene()), Scene::Idle);
+}
+
 #[gpui::test]
 fn segment_cache_evicts_dirty_suffix_and_clears_on_reset(cx: &mut TestAppContext) {
     use pi_rpc::Incoming;

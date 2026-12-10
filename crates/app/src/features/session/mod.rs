@@ -73,8 +73,8 @@ pub enum SessionEvent {
     },
     /// Something the window chrome shows may have changed: [`SessionView::title`],
     /// [`SessionView::is_running`], [`SessionView::session_file`],
-    /// [`SessionView::conversation`], [`SessionView::cwd`] or
-    /// [`SessionView::model_choices`]. Streaming
+    /// [`SessionView::conversation`], [`SessionView::cwd`],
+    /// [`SessionView::ciel_scene`] or [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
     ChromeChanged,
     /// A message was sent to the agent (and taken), or its reply finished:
@@ -143,6 +143,7 @@ pub enum SessionEvent {
 struct Chrome {
     title: String,
     running: bool,
+    scene: gentle_core::ciel::Scene,
     needs_you: bool,
     session_file: Option<PathBuf>,
     conversation: u64,
@@ -817,6 +818,13 @@ impl SessionView {
         self.transcript.running
     }
 
+    /// The Ciel scene this agent shows, from its turn and the tools it runs
+    /// ([`gentle_core::ciel::scene_for`]). A change emits
+    /// [`SessionEvent::ChromeChanged`].
+    pub fn ciel_scene(&self) -> gentle_core::ciel::Scene {
+        gentle_core::ciel::scene_for(&gentle_core::ciel::AgentActivity::of(&self.transcript))
+    }
+
     /// The backend answered (its model list came back), or it isn't coming
     /// up: it failed to start, exited, or its folder is gone. The window
     /// holds its startup checks until one tab's is, so they don't compete
@@ -1047,6 +1055,7 @@ impl SessionView {
         let chrome = Chrome {
             title: self.title(),
             running: self.is_running(),
+            scene: self.ciel_scene(),
             needs_you: self.needs_you(),
             session_file: self.session_file(),
             conversation: self.conversation,

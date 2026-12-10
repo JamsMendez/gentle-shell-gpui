@@ -39,6 +39,78 @@ impl Scene {
     }
 }
 
+/// What an agent tab is doing, as far as its scene cares: whether its turn
+/// runs, and how many of the tool calls still running only explore
+/// ([`is_exploring_tool`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentActivity {
+    pub turn_running: bool,
+    pub running_tools: usize,
+    pub exploring_tools: usize,
+}
+
+impl AgentActivity {
+    /// The activity a conversation shows: its turn, and the tool items
+    /// still [`ToolStatus::Running`](crate::transcript::ToolStatus).
+    pub fn of(transcript: &crate::transcript::Transcript) -> Self {
+        use crate::transcript::{Item, ToolStatus};
+        let mut activity = AgentActivity {
+            turn_running: transcript.running,
+            ..AgentActivity::default()
+        };
+        // Running calls are the latest ones: stop once all were seen.
+        let mut left = transcript.running_tools();
+        for item in transcript.items.iter().rev() {
+            if left == 0 {
+                break;
+            }
+            if let Item::Tool {
+                name,
+                args,
+                status: ToolStatus::Running,
+                ..
+            } = item
+            {
+                left -= 1;
+                activity.running_tools += 1;
+                if is_exploring_tool(name, args) {
+                    activity.exploring_tools += 1;
+                }
+            }
+        }
+        activity
+    }
+}
+
+/// The scene an agent shows: [`Scene::Idle`] while it waits (no turn runs,
+/// which includes a backend that is not running or exited);
+/// [`Scene::Explorer`] while its turn runs only exploring tools (at least
+/// one, every one [`is_exploring_tool`]); [`Scene::Processing`] while its
+/// turn runs anything else, or no tool (the model thinks or writes).
+pub fn scene_for(activity: &AgentActivity) -> Scene {
+    if !activity.turn_running {
+        Scene::Idle
+    } else if activity.running_tools > 0 && activity.exploring_tools == activity.running_tools {
+        Scene::Explorer
+    } else {
+        Scene::Processing
+    }
+}
+
+/// Whether a tool call only explores: the read-only `read`, `grep`, `find`
+/// and `ls` (also namespaced, `server__read`), or a `subagent_run` whose
+/// `agent` names an explorer (`explore`, `gentle-ai-explore`).
+pub fn is_exploring_tool(name: &str, args: &serde_json::Value) -> bool {
+    let name = name.rsplit("__").next().unwrap_or(name);
+    match name {
+        "read" | "grep" | "find" | "ls" => true,
+        "subagent_run" => args["agent"]
+            .as_str()
+            .is_some_and(|agent| agent.to_ascii_lowercase().contains("explore")),
+        _ => false,
+    }
+}
+
 /// The folder every scene shares (alert overlay, fonts, host stylesheet).
 pub const SHARED: &str = "shared";
 
@@ -212,6 +284,121 @@ pub fn respond<'a>(path: &str, file: impl Fn(&str) -> Option<&'a [u8]>) -> Respo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Transcript;
+    use serde_json::json;
+
+    fn start(id: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": args})
+    }
+
+    fn end(id: &str) -> serde_json::Value {
+        json!({"type": "tool_execution_end", "toolCallId": id, "result": {"content": []}})
+    }
+
+    fn scene_of(transcript: &Transcript) -> Scene {
+        scene_for(&AgentActivity::of(transcript))
+    }
+
+    #[test]
+    fn exploring_tools_are_the_read_only_ones_and_explore_helpers() {
+        for name in [
+            "read",
+            "grep",
+            "find",
+            "ls",
+            "server__read",
+            "mcp__fs__grep",
+        ] {
+            assert!(is_exploring_tool(name, &json!({})), "{name}");
+        }
+        for agent in ["explore", "gentle-ai-explore", "Explorer"] {
+            assert!(
+                is_exploring_tool("subagent_run", &json!({"agent": agent})),
+                "{agent}"
+            );
+        }
+        for (name, args) in [
+            ("bash", json!({"command": "ls"})),
+            ("edit", json!({})),
+            ("write", json!({})),
+            ("codegraph", json!({})),
+            ("todo", json!({})),
+            ("reader", json!({})),
+            ("subagent_run", json!({"agent": "gentle-ai-worker"})),
+            ("subagent_run", json!({})),
+            ("subagent_status", json!({"agent": "explore"})),
+            ("", json!({})),
+        ] {
+            assert!(!is_exploring_tool(name, &args), "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn scene_follows_the_turn_and_its_running_tools() {
+        let idle = AgentActivity::default();
+        assert_eq!(scene_for(&idle), Scene::Idle);
+        let thinking = AgentActivity {
+            turn_running: true,
+            ..idle
+        };
+        assert_eq!(scene_for(&thinking), Scene::Processing);
+        let exploring = AgentActivity {
+            turn_running: true,
+            running_tools: 2,
+            exploring_tools: 2,
+        };
+        assert_eq!(scene_for(&exploring), Scene::Explorer);
+        let mixed = AgentActivity {
+            exploring_tools: 1,
+            ..exploring
+        };
+        assert_eq!(scene_for(&mixed), Scene::Processing);
+        // Tools reported without a turn (a stale count) never animate.
+        let stale = AgentActivity {
+            turn_running: false,
+            ..exploring
+        };
+        assert_eq!(scene_for(&stale), Scene::Idle);
+    }
+
+    #[test]
+    fn a_turn_moves_through_the_scenes() {
+        let mut t = Transcript::default();
+        assert_eq!(scene_of(&t), Scene::Idle);
+        t.apply(&json!({"type": "agent_start"}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&start("r1", "read", json!({"path": "a.rs"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&start("g1", "grep", json!({"pattern": "x"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        // A read and a shell at once: the agent is at work, not exploring.
+        t.apply(&start("b1", "bash", json!({"command": "cargo test"})));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&end("b1"));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&end("r1"));
+        t.apply(&end("g1"));
+        // Back to the model thinking.
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&start("s1", "subagent_run", json!({"agent": "explore"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&end("s1"));
+        t.apply(&start("u1", "some_unknown_tool", json!({})));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&json!({"type": "agent_end"}));
+        t.apply(&json!({"type": "agent_settled", "aborted": false}));
+        assert_eq!(scene_of(&t), Scene::Idle);
+    }
+
+    #[test]
+    fn a_backend_gone_mid_exploration_is_idle() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&start("r1", "read", json!({})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.interrupt();
+        assert_eq!(scene_of(&t), Scene::Idle);
+    }
 
     const PAGE: &str = "<!DOCTYPE html>\r\n<html lang=\"en\">\r\n<head>\r\n<meta charset=\"utf-8\" />\r\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src qrc:; style-src qrc:; font-src qrc:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'\" />\r\n<title>CieLinux processing scene</title>\r\n<link rel=\"stylesheet\" href=\"styles.css\" />\r\n</head>\r\n<body>\r\n<script src=\"js/main.js\"></script>\r\n</body>\r\n</html>\r\n";
 
