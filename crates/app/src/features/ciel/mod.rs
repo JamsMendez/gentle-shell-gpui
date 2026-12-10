@@ -246,9 +246,9 @@ pub fn origin_url(path: &str) -> String {
 }
 
 /// The address a `WebSurface::ciel` loads to show `scene` (its mini
-/// variant at 30 fps).
-pub fn scene_url(scene: Scene) -> String {
-    origin_url(&ciel::scene_path(scene))
+/// variant at 30 fps), with `alert` on for its remaining milliseconds.
+pub fn scene_url(scene: Scene, alert: Option<(ciel::Alert, u64)>) -> String {
+    origin_url(&ciel::scene_path_with_alert(scene, alert))
 }
 
 #[cfg(test)]
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn scene_urls_are_on_the_scene_origin() {
-        let url = scene_url(Scene::Processing);
+        let url = scene_url(Scene::Processing, None);
         assert!(url.ends_with("/processing/index.html?variant=mini&fps=30"));
         assert!(url.starts_with(&origin_url("")));
     }

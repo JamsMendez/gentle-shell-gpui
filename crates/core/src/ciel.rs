@@ -206,6 +206,100 @@ pub fn scene_path(scene: Scene) -> String {
     format!("{}/index.html?variant=mini&fps=30", scene.name())
 }
 
+/// An alert the scene draws over itself (CielScenes `alert-overlay.js`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    /// A tool call failed (a test, a command, a read).
+    Failed,
+    /// A decision waits for the user.
+    Warning,
+}
+
+impl Alert {
+    /// The overlay's name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Alert::Failed => "failed",
+            Alert::Warning => "warning",
+        }
+    }
+}
+
+/// How long the page shows an alert, in milliseconds: a failure a few
+/// seconds; a warning as long as the decision waits (an hour, taken down
+/// as soon as it is answered).
+pub fn alert_ms(alert: Alert) -> u64 {
+    match alert {
+        Alert::Failed => 5_000,
+        Alert::Warning => 3_600_000,
+    }
+}
+
+/// What the scene's agent shows an alert for: how many of its tool calls
+/// failed so far ([`Transcript::tool_failures`](crate::transcript::Transcript::tool_failures))
+/// and whether a decision waits for the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlertSignals {
+    pub failures: u64,
+    pub waiting: bool,
+}
+
+/// A change to the alert on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertChange {
+    Show(Alert),
+    Hide,
+}
+
+/// What the alert does when the scene's agent goes from `before` to `now`
+/// while `showing` is on the page. `before` is `None` when the scene just
+/// started following this agent (another tab): failures it had before
+/// show nothing, and the last agent's alert goes. A new failure shows
+/// [`Alert::Failed`], which beats a warning; a decision that starts
+/// waiting shows [`Alert::Warning`] until it is answered.
+pub fn alert_change(
+    before: Option<AlertSignals>,
+    now: AlertSignals,
+    showing: Option<Alert>,
+) -> Option<AlertChange> {
+    if before.is_some_and(|before| now.failures > before.failures) {
+        return Some(AlertChange::Show(Alert::Failed));
+    }
+    let rose = now.waiting && before.is_none_or(|before| !before.waiting);
+    match showing {
+        Some(Alert::Failed) if before.is_some() => None,
+        Some(Alert::Warning) if now.waiting && before.is_some() => None,
+        _ if rose => Some(AlertChange::Show(Alert::Warning)),
+        Some(_) if before.is_none() || !now.waiting => Some(AlertChange::Hide),
+        _ => None,
+    }
+}
+
+/// The script that applies `change` to a loaded scene page (through the
+/// overlay's `cielinuxAlertCommand`; nothing when the page has none).
+pub fn alert_script(change: AlertChange) -> String {
+    let command = match change {
+        AlertChange::Show(alert) => format!(
+            r#"{{"type":"show","kind":"{}","duration":{}}}"#,
+            alert.name(),
+            alert_ms(alert)
+        ),
+        AlertChange::Hide => r#"{"type":"hide"}"#.to_string(),
+    };
+    format!("window.cielinuxAlertCommand&&cielinuxAlertCommand('{command}')")
+}
+
+/// [`scene_path`], showing `alert` for its remaining milliseconds as the
+/// page loads (the overlay's `#kind=…&duration=…`): a scene that changes
+/// while an alert shows keeps it.
+pub fn scene_path_with_alert(scene: Scene, alert: Option<(Alert, u64)>) -> String {
+    let path = scene_path(scene);
+    match alert {
+        Some((alert, ms)) => format!("{path}#kind={}&duration={ms}", alert.name()),
+        None => path,
+    }
+}
+
 /// The Content-Type of a servable file, by extension.
 pub fn content_type(path: &str) -> Option<&'static str> {
     let extension = path.rsplit_once('.')?.1;
@@ -372,6 +466,125 @@ mod tests {
 
     fn scene_of(transcript: &Transcript) -> Scene {
         scene_for(&AgentActivity::of(transcript))
+    }
+
+    fn signals(failures: u64, waiting: bool) -> AlertSignals {
+        AlertSignals { failures, waiting }
+    }
+
+    #[test]
+    fn a_new_failure_shows_the_failed_alert() {
+        let before = Some(signals(2, false));
+        assert_eq!(
+            alert_change(before, signals(3, false), None),
+            Some(AlertChange::Show(Alert::Failed))
+        );
+        // Over a warning too: a failure beats it.
+        assert_eq!(
+            alert_change(
+                Some(signals(0, true)),
+                signals(1, true),
+                Some(Alert::Warning)
+            ),
+            Some(AlertChange::Show(Alert::Failed))
+        );
+        assert_eq!(alert_change(before, signals(2, false), None), None);
+    }
+
+    #[test]
+    fn failures_an_agent_had_before_it_was_watched_show_nothing() {
+        assert_eq!(alert_change(None, signals(4, false), None), None);
+        // A new conversation starts counting again: no alert.
+        assert_eq!(
+            alert_change(Some(signals(4, false)), signals(0, false), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_decision_shows_the_warning_while_it_waits() {
+        assert_eq!(
+            alert_change(Some(signals(0, false)), signals(0, true), None),
+            Some(AlertChange::Show(Alert::Warning))
+        );
+        // Watching an agent that already waits.
+        assert_eq!(
+            alert_change(None, signals(0, true), None),
+            Some(AlertChange::Show(Alert::Warning))
+        );
+        // Still waiting: shown already.
+        assert_eq!(
+            alert_change(
+                Some(signals(0, true)),
+                signals(0, true),
+                Some(Alert::Warning)
+            ),
+            None
+        );
+        // Answered: it goes.
+        assert_eq!(
+            alert_change(
+                Some(signals(0, true)),
+                signals(0, false),
+                Some(Alert::Warning)
+            ),
+            Some(AlertChange::Hide)
+        );
+        // A failure on screen keeps its turn.
+        assert_eq!(
+            alert_change(
+                Some(signals(1, false)),
+                signals(1, true),
+                Some(Alert::Failed)
+            ),
+            None
+        );
+        assert_eq!(
+            alert_change(
+                Some(signals(1, true)),
+                signals(1, false),
+                Some(Alert::Failed)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn watching_another_agent_drops_the_last_ones_alert() {
+        assert_eq!(
+            alert_change(None, signals(0, false), Some(Alert::Failed)),
+            Some(AlertChange::Hide)
+        );
+        assert_eq!(
+            alert_change(None, signals(0, false), Some(Alert::Warning)),
+            Some(AlertChange::Hide)
+        );
+    }
+
+    #[test]
+    fn alerts_reach_the_page_as_its_commands_and_address() {
+        assert_eq!(
+            alert_script(AlertChange::Show(Alert::Failed)),
+            r#"window.cielinuxAlertCommand&&cielinuxAlertCommand('{"type":"show","kind":"failed","duration":5000}')"#
+        );
+        assert_eq!(
+            alert_script(AlertChange::Show(Alert::Warning)),
+            r#"window.cielinuxAlertCommand&&cielinuxAlertCommand('{"type":"show","kind":"warning","duration":3600000}')"#
+        );
+        assert_eq!(
+            alert_script(AlertChange::Hide),
+            r#"window.cielinuxAlertCommand&&cielinuxAlertCommand('{"type":"hide"}')"#
+        );
+        assert_eq!(
+            scene_path_with_alert(Scene::Idle, Some((Alert::Failed, 1200))),
+            "idle/index.html?variant=mini&fps=30#kind=failed&duration=1200"
+        );
+        assert_eq!(
+            scene_path_with_alert(Scene::Processing, None),
+            scene_path(Scene::Processing)
+        );
+        assert_eq!(alert_ms(Alert::Failed), 5000);
+        assert_eq!(alert_ms(Alert::Warning), 3_600_000);
     }
 
     #[test]

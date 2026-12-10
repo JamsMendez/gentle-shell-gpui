@@ -144,6 +144,7 @@ struct Chrome {
     title: String,
     running: bool,
     scene: gentle_core::ciel::Scene,
+    failures: u64,
     needs_you: bool,
     session_file: Option<PathBuf>,
     conversation: u64,
@@ -830,6 +831,12 @@ impl SessionView {
         gentle_core::ciel::scene_for(&gentle_core::ciel::AgentActivity::of(&self.transcript))
     }
 
+    /// How many of this agent's tool calls failed as they ran, for the
+    /// Ciel scene's alert. A change emits [`SessionEvent::ChromeChanged`].
+    pub fn tool_failures(&self) -> u64 {
+        self.transcript.tool_failures()
+    }
+
     /// The backend answered (its model list came back), or it isn't coming
     /// up: it failed to start, exited, or its folder is gone. The window
     /// holds its startup checks until one tab's is, so they don't compete
@@ -1080,6 +1087,7 @@ impl SessionView {
             title: self.title(),
             running: self.is_running(),
             scene: self.ciel_scene(),
+            failures: self.tool_failures(),
             needs_you: self.needs_you(),
             session_file: self.session_file(),
             conversation: self.conversation,

@@ -22,7 +22,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gentle_core::ciel::{BLOCK_PAD, Placement, Scene, block_side};
+use std::time::{Duration, Instant};
+
+use gentle_core::ciel::{
+    Alert, AlertChange, AlertSignals, BLOCK_PAD, Placement, Scene, alert_change, alert_ms,
+    alert_script, block_side,
+};
 use gpui_kit::FocusHandle;
 
 use super::*;
@@ -62,6 +67,11 @@ pub(in super::super) struct CielBlock {
     /// What held the keyboard last frame. A change (a menu opening) draws
     /// once more: an open menu is only known from a drawn frame.
     focus: Option<FocusHandle>,
+    /// The pane whose agent the scene follows, with its alert signals as
+    /// last seen.
+    watched: Option<(PaneId, AlertSignals)>,
+    /// The alert on the page and when it started.
+    alert: Option<(Alert, Instant)>,
 }
 
 /// The block's side for a room measured at `room`, given the block drawn
@@ -146,6 +156,7 @@ impl Workspace {
             .flatten();
         self.ciel.side.set(side);
         self.ciel.concealed = concealed;
+        let alert = self.follow_ciel_alert(Instant::now());
         if side.is_none() {
             self.ciel.focus = None;
             if let Some((surface, _)) = self.ciel.surface.take() {
@@ -164,12 +175,16 @@ impl Workspace {
             window.on_next_frame(|window, _| window.refresh());
         }
         let scene = self.active_ciel_scene();
+        let on_load = self.ciel_alert_left(Instant::now());
         match &mut self.ciel.surface {
             Some((surface, shown)) => {
                 if *shown != scene {
+                    // The page loads afresh: the alert on it comes along.
                     *shown = scene;
-                    let url = crate::features::ciel::scene_url(scene);
+                    let url = crate::features::ciel::scene_url(scene, on_load);
                     surface.update(cx, |surface, cx| surface.navigate(url, cx));
+                } else if let Some(change) = alert {
+                    surface.read(cx).evaluate(&alert_script(change));
                 }
                 // Decorative: a page that took the keyboard (macOS) gives it
                 // back to the app.
@@ -178,11 +193,61 @@ impl Workspace {
                 }
             }
             None => {
-                let url = crate::features::ciel::scene_url(scene);
+                let url = crate::features::ciel::scene_url(scene, on_load);
                 self.ciel.surface = Some((cx.new(|_| WebSurface::ciel(url)), scene));
             }
         }
         self.lend_ciel_slot(target, cx);
+    }
+
+    /// Follow the active tab's focused pane's alert signals: what changes
+    /// on the page ([`alert_change`]), now. A failure's alert is over once
+    /// its time is up; a pane that isn't followed anymore (another tab,
+    /// none) is followed from scratch.
+    fn follow_ciel_alert(&mut self, now: Instant) -> Option<AlertChange> {
+        if let Some((alert, at)) = self.ciel.alert
+            && alert == Alert::Failed
+            && now.saturating_duration_since(at) >= Duration::from_millis(alert_ms(alert))
+        {
+            self.ciel.alert = None;
+        }
+        let watched = self.focused_pane().map(|id| {
+            let signals = self
+                .panes
+                .get(&id)
+                .map_or_else(AlertSignals::default, |pane| AlertSignals {
+                    failures: pane.failures,
+                    waiting: pane.needs_you,
+                });
+            (id, signals)
+        });
+        let before = self
+            .ciel
+            .watched
+            .zip(watched)
+            .and_then(|((was, before), (id, _))| (was == id).then_some(before));
+        let showing = self.ciel.alert.map(|(alert, _)| alert);
+        self.ciel.watched = watched;
+        let change = match watched {
+            Some((_, signals)) => alert_change(before, signals, showing),
+            None => showing.map(|_| AlertChange::Hide),
+        };
+        match change {
+            Some(AlertChange::Show(alert)) => self.ciel.alert = Some((alert, now)),
+            Some(AlertChange::Hide) => self.ciel.alert = None,
+            None => {}
+        }
+        change
+    }
+
+    /// The alert on the page with the milliseconds it has left at `now`,
+    /// for a page that loads now.
+    fn ciel_alert_left(&self, now: Instant) -> Option<(Alert, u64)> {
+        let (alert, at) = self.ciel.alert?;
+        let spent =
+            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
+        let left = alert_ms(alert).saturating_sub(spent);
+        (left > 0).then_some((alert, left))
     }
 
     /// Lend the place at the bottom of its task panel to `session` (with
@@ -447,6 +512,51 @@ mod tests {
             ws.activate(0, window, cx);
             assert_eq!(ws.focused_pane(), Some(first));
             assert_eq!(ws.active_ciel_scene(), Scene::Processing);
+        });
+    }
+
+    #[gpui::test]
+    fn the_alert_follows_the_focused_agents_failures_and_decisions(cx: &mut TestAppContext) {
+        use gentle_core::ciel::{Alert, AlertChange};
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let first = file_tab(ws, "a.txt", window, cx);
+            let t0 = std::time::Instant::now();
+            ws.panes.get_mut(&first).unwrap().failures = 3;
+            assert_eq!(ws.follow_ciel_alert(t0), None, "old failures");
+
+            ws.panes.get_mut(&first).unwrap().failures = 4;
+            assert_eq!(
+                ws.follow_ciel_alert(t0),
+                Some(AlertChange::Show(Alert::Failed))
+            );
+            assert_eq!(ws.ciel_alert_left(t0), Some((Alert::Failed, 5000)));
+            let later = t0 + std::time::Duration::from_millis(1500);
+            assert_eq!(ws.ciel_alert_left(later), Some((Alert::Failed, 3500)));
+
+            // Its time is up: a decision now shows the warning.
+            let up = t0 + std::time::Duration::from_secs(6);
+            ws.panes.get_mut(&first).unwrap().needs_you = true;
+            assert_eq!(
+                ws.follow_ciel_alert(up),
+                Some(AlertChange::Show(Alert::Warning))
+            );
+            assert_eq!(ws.follow_ciel_alert(up), None, "shown already");
+
+            // Another tab: the last agent's alert goes.
+            let second = file_tab(ws, "b.txt", window, cx);
+            assert_eq!(ws.focused_pane(), Some(second));
+            assert_eq!(ws.follow_ciel_alert(up), Some(AlertChange::Hide));
+            assert_eq!(ws.ciel_alert_left(up), None);
+
+            // Back to the one still waiting: its warning again.
+            ws.activate(0, window, cx);
+            assert_eq!(
+                ws.follow_ciel_alert(up),
+                Some(AlertChange::Show(Alert::Warning))
+            );
+            ws.panes.get_mut(&first).unwrap().needs_you = false;
+            assert_eq!(ws.follow_ciel_alert(up), Some(AlertChange::Hide));
         });
     }
 
