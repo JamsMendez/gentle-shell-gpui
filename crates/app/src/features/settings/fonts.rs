@@ -5,12 +5,14 @@
 //! each closed picker follows a glyph in the family it uses.
 //! Hovering a family or moving to it previews it in the Reading Desk only;
 //! a click or Enter applies it at once, with a toast that undoes it.
+//! Code and terminal also take a size and a line height, typed in number
+//! fields that preview while typing and apply on Enter or on leaving them.
 
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::shared::button::ActionButton;
-use gentle_core::fonts::{self, MAX_SIZE, MIN_SIZE};
+use gentle_core::fonts::{self, LineHeightInput, MAX_SIZE, MIN_SIZE, parse_line_height};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
@@ -101,12 +103,28 @@ fn slot_index(slot: FontSlot) -> usize {
     }
 }
 
+/// The slots with a line height of their own, in the order of their fields.
+const LINE_SLOTS: [FontSlot; 2] = [FontSlot::Code, FontSlot::Terminal];
+
+/// The index of `slot` in [`LINE_SLOTS`]; the interface has no field.
+fn line_index(slot: FontSlot) -> Option<usize> {
+    LINE_SLOTS.iter().position(|&s| s == slot)
+}
+
+/// A line height as its field shows it: empty for the default, else the
+/// number without trailing zeros (`1.5`, `2`, `1.25`).
+fn format_line_height(value: Option<f32>) -> String {
+    value.map(|v| format!("{v}")).unwrap_or_default()
+}
+
 /// One applied font change, holding what the slot had before so the toast
 /// can put it back.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Change {
     Family(FontSlot, Option<SharedString>),
     Size(FontSlot, f32),
+    /// `None` is the default line height.
+    LineHeight(FontSlot, Option<f32>),
 }
 
 impl Change {
@@ -117,6 +135,7 @@ impl Change {
         match self {
             Change::Family(slot, family) => fonts.set(*slot, family.clone()),
             Change::Size(slot, size) => fonts.set_size(*slot, *size),
+            Change::LineHeight(slot, value) => fonts.set_line_height(*slot, *value),
         }
         fonts
     }
@@ -138,6 +157,17 @@ impl Change {
                 slot_label(slot),
                 format_size(applied.size(slot))
             ),
+            Change::LineHeight(slot, _) => match applied.line_height(slot) {
+                Some(value) => format!(
+                    "{} line height changed to {}. Click to undo.",
+                    line_label(slot),
+                    format_line_height(Some(value))
+                ),
+                None => format!(
+                    "{} line height reset to default. Click to undo.",
+                    line_label(slot)
+                ),
+            },
         }
     }
 }
@@ -146,12 +176,13 @@ impl Change {
 struct FontToast;
 
 /// What the Reading Desk draws: the applied fonts, with the family under the
-/// open picker's cursor (`peek`) and any valid size being typed laid over
-/// them. Nothing here reaches the app.
+/// open picker's cursor (`peek`) and any valid size or line height being
+/// typed laid over them. Nothing here reaches the app.
 pub(super) fn preview_fonts(
     applied: &Fonts,
     peek: Option<(FontSlot, Option<&str>)>,
     texts: &[String; 3],
+    line_texts: &[String; 2],
 ) -> Fonts {
     let mut fonts = applied.clone();
     if let Some((slot, family)) = peek {
@@ -163,6 +194,11 @@ pub(super) fn preview_fonts(
     for slot in FontSlot::ALL {
         if let SizeInput::Valid(size) = parse_size(&texts[slot_index(slot)]) {
             fonts.set_size(slot, size);
+        }
+    }
+    for (slot, text) in LINE_SLOTS.into_iter().zip(line_texts) {
+        if let LineHeightInput::Valid(value) = parse_line_height(text) {
+            fonts.set_line_height(slot, Some(value));
         }
     }
     fonts
@@ -193,6 +229,11 @@ pub(super) struct FontsUi {
     texts: [String; 3],
     /// One number field per slot, in `FontSlot::ALL` order.
     sizes: [Entity<InputState>; 3],
+    /// The text of each line height field, in [`LINE_SLOTS`] order; empty is
+    /// the default. A valid one previews until Enter or leaving applies it.
+    line_texts: [String; 2],
+    /// One line height field per slot in [`LINE_SLOTS`].
+    line_heights: [Entity<InputState>; 2],
     /// Whether the Reading Desk is expanded.
     pub(super) desk_open: bool,
     pub(super) open: Option<FontSlot>,
@@ -220,6 +261,15 @@ impl FontsUi {
         let sizes = texts
             .clone()
             .map(|text| cx.new(|cx| InputState::new(window, cx).default_value(text)));
+        let line_texts = LINE_SLOTS.map(|slot| format_line_height(applied.line_height(slot)));
+        let auto = language::text(cx, "settings.appearance.fonts.line_height_auto");
+        let line_heights = line_texts.clone().map(|text| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(auto.clone())
+                    .default_value(text)
+            })
+        });
         let mut subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event
                 && this.fonts.open.is_some()
@@ -250,6 +300,22 @@ impl FontsUi {
                 },
             ));
         }
+        for (index, (slot, input)) in LINE_SLOTS.into_iter().zip(&line_heights).enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.fonts.line_texts[index] = input.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.commit_line_height(slot, window, cx);
+                    }
+                    InputEvent::Focus => {}
+                },
+            ));
+        }
         // An undo from the toast (or any other font change) shows in the fields.
         subscriptions.push(
             cx.observe_global_in::<themes::Themes>(window, |this, window, cx| {
@@ -259,6 +325,8 @@ impl FontsUi {
         Self {
             texts,
             sizes,
+            line_texts,
+            line_heights,
             desk_open: true,
             open: None,
             search,
@@ -282,6 +350,12 @@ impl FontsUi {
         let search = language::text(cx, "settings.appearance.fonts.search");
         self.search
             .update(cx, |state, cx| state.set_placeholder(search, window, cx));
+        let auto = language::text(cx, "settings.appearance.fonts.line_height_auto");
+        for input in &self.line_heights {
+            input.update(cx, |state, cx| {
+                state.set_placeholder(auto.clone(), window, cx)
+            });
+        }
     }
 
     fn rebuild_entries(&mut self) {
@@ -314,6 +388,15 @@ fn fit_rows(list: UniformList, max: Rems, scroll: &UniformListScrollHandle) -> D
                 .min_h_0(),
         )
         .vertical_scrollbar(scroll)
+}
+
+/// How the line height toast names `slot`.
+fn line_label(slot: FontSlot) -> &'static str {
+    match slot {
+        FontSlot::Interface => "Interface",
+        FontSlot::Code => "Code",
+        FontSlot::Terminal => "Terminal",
+    }
 }
 
 fn slot_label(slot: FontSlot) -> &'static str {
@@ -502,6 +585,33 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Enter or leaving a line height field: apply a valid new value, or
+    /// the default when the field is blank; else put the applied value back.
+    fn commit_line_height(&mut self, slot: FontSlot, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = line_index(slot) else {
+            return;
+        };
+        let applied = cx.global::<themes::Themes>().fonts.clone();
+        let before = applied.line_height(slot);
+        let typed = match parse_line_height(&self.fonts.line_texts[index]) {
+            LineHeightInput::Valid(value) => Some(Some(value)),
+            LineHeightInput::Default => Some(None),
+            LineHeightInput::Incomplete | LineHeightInput::Invalid => None,
+        };
+        let mut next = applied.clone();
+        if let Some(value) = typed {
+            next.set_line_height(slot, value);
+        }
+        if next != applied {
+            self.apply_font_change(next, Change::LineHeight(slot, before), window, cx);
+        }
+        // What the app uses now, written the field's way (`1.50` → `1.5`).
+        let now = cx.global::<themes::Themes>().fonts.line_height(slot);
+        self.fonts.line_texts[index] = format_line_height(now);
+        self.set_line_height_input(index, window, cx);
+        cx.notify();
+    }
+
     fn apply_font_change(
         &mut self,
         next: Fonts,
@@ -527,10 +637,26 @@ impl SettingsView {
         window.push_notification(note, cx);
     }
 
-    /// Esc in a size field: put the applied size back and leave the field,
-    /// instead of letting Esc close the whole screen. False when no size
-    /// field has focus.
+    /// Esc in a size or line height field: put the applied value back and
+    /// leave the field, instead of letting Esc close the whole screen. False
+    /// when no such field has focus.
     fn cancel_size_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(index) = (0..LINE_SLOTS.len()).find(|&index| {
+            self.fonts.line_heights[index]
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        }) {
+            let applied = cx
+                .global::<themes::Themes>()
+                .fonts
+                .line_height(LINE_SLOTS[index]);
+            self.fonts.line_texts[index] = format_line_height(applied);
+            self.set_line_height_input(index, window, cx);
+            window.blur(cx);
+            cx.notify();
+            return true;
+        }
         let Some(slot) = FontSlot::ALL.into_iter().find(|&slot| {
             self.fonts.sizes[slot_index(slot)]
                 .read(cx)
@@ -549,7 +675,8 @@ impl SettingsView {
         true
     }
 
-    /// Show the applied sizes in every field the user is not typing in.
+    /// Show the applied sizes and line heights in every field the user is
+    /// not typing in.
     fn sync_size_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let applied = cx.global::<themes::Themes>().fonts.clone();
         for slot in FontSlot::ALL {
@@ -560,6 +687,23 @@ impl SettingsView {
             self.fonts.texts[slot_index(slot)] = format_size(applied.size(slot));
             self.set_size_input(slot, window, cx);
         }
+        for (index, slot) in LINE_SLOTS.into_iter().enumerate() {
+            let input = &self.fonts.line_heights[index];
+            if input.read(cx).focus_handle(cx).is_focused(window) {
+                continue;
+            }
+            self.fonts.line_texts[index] = format_line_height(applied.line_height(slot));
+            self.set_line_height_input(index, window, cx);
+        }
+    }
+
+    fn set_line_height_input(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.fonts.line_texts[index].clone();
+        self.fonts.line_heights[index].update(cx, |state, cx| {
+            if state.value().as_ref() != text {
+                state.set_value(text, window, cx);
+            }
+        });
     }
 
     fn set_size_input(&mut self, slot: FontSlot, window: &mut Window, cx: &mut Context<Self>) {
@@ -581,7 +725,7 @@ impl SettingsView {
                 .get(fonts.cursor)
                 .map(|entry| (slot, entry.as_deref()))
         });
-        let preview = preview_fonts(applied, peek, &fonts.texts);
+        let preview = preview_fonts(applied, peek, &fonts.texts, &fonts.line_texts);
         let previewing = preview != *applied;
         (preview, previewing)
     }
@@ -624,6 +768,57 @@ impl SettingsView {
                 )
             })
             .collect()
+    }
+
+    /// The line height rows of code and the terminal, below the font rows.
+    pub(super) fn fonts_line_height_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let hint: SharedString =
+            language::text(cx, "settings.appearance.fonts.line_height_hint").into();
+        LINE_SLOTS
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                let name = language::text(
+                    cx,
+                    match slot {
+                        FontSlot::Terminal => "settings.appearance.fonts.terminal_line_height",
+                        _ => "settings.appearance.fonts.code_line_height",
+                    },
+                );
+                setting(name, Some(hint.clone()), self.line_height_field(index))
+            })
+            .collect()
+    }
+
+    /// A line height field, as wide as a size field, with its unit inside.
+    fn line_height_field(&self, index: usize) -> Div {
+        let input = &self.fonts.line_heights[index];
+        let invalid = parse_line_height(&self.fonts.line_texts[index]) == LineHeightInput::Invalid;
+        h_flex()
+            .w(rems(80. / 16.))
+            .flex_shrink_0()
+            .items_center()
+            .child(
+                super::layout::field(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(28. / 16.))
+                                .child(Input::new(input).appearance(false).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(ui::faint())
+                                .child("×"),
+                        ),
+                    invalid,
+                )
+                .px_2(),
+            )
     }
 
     /// The size column: a number field for code and terminal. The interface
@@ -837,8 +1032,8 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::{
-        Change, FontSlot, HashSet, SizeInput, effective_family, entry_cursor, fit_rows,
-        format_size, parse_size, picker_entries, preview_fonts,
+        Change, FontSlot, HashSet, LINE_SLOTS, SizeInput, effective_family, entry_cursor, fit_rows,
+        format_line_height, format_size, parse_size, picker_entries, preview_fonts,
     };
     use crate::shared::themes::Fonts;
     use crate::shared::ui;
@@ -853,6 +1048,18 @@ mod tests {
 
     fn texts(fonts: &Fonts) -> [String; 3] {
         FontSlot::ALL.map(|slot| format_size(fonts.size(slot)))
+    }
+
+    fn line_texts(fonts: &Fonts) -> [String; 2] {
+        LINE_SLOTS.map(|slot| format_line_height(fonts.line_height(slot)))
+    }
+
+    #[test]
+    fn line_heights_show_without_trailing_zeros_and_empty_for_the_default() {
+        assert_eq!(format_line_height(None), "");
+        assert_eq!(format_line_height(Some(1.5)), "1.5");
+        assert_eq!(format_line_height(Some(2.)), "2");
+        assert_eq!(format_line_height(Some(1.25)), "1.25");
     }
 
     #[test]
@@ -874,7 +1081,10 @@ mod tests {
     #[test]
     fn nothing_hovered_or_typed_previews_the_applied_fonts() {
         let applied = Fonts::default();
-        assert_eq!(preview_fonts(&applied, None, &texts(&applied)), applied);
+        assert_eq!(
+            preview_fonts(&applied, None, &texts(&applied), &line_texts(&applied)),
+            applied
+        );
     }
 
     #[test]
@@ -884,6 +1094,7 @@ mod tests {
             &applied,
             Some((FontSlot::Code, Some("IosevkaTerm"))),
             &texts(&applied),
+            &line_texts(&applied),
         );
         assert_eq!(
             preview.get(FontSlot::Code).map(|f| f.as_ref()),
@@ -895,7 +1106,12 @@ mod tests {
         // Hovering the Default row of a chosen slot previews the default.
         let mut chosen = Fonts::default();
         chosen.set(FontSlot::Code, Some("Menlo".into()));
-        let preview = preview_fonts(&chosen, Some((FontSlot::Code, None)), &texts(&chosen));
+        let preview = preview_fonts(
+            &chosen,
+            Some((FontSlot::Code, None)),
+            &texts(&chosen),
+            &line_texts(&chosen),
+        );
         assert_eq!(preview.get(FontSlot::Code), None);
     }
 
@@ -904,16 +1120,43 @@ mod tests {
         let applied = Fonts::default();
         let mut typed = texts(&applied);
         typed[2] = "18".into();
-        let preview = preview_fonts(&applied, None, &typed);
+        let lines = line_texts(&applied);
+        let preview = preview_fonts(&applied, None, &typed, &lines);
         assert_eq!(preview.size(FontSlot::Terminal), 18.);
         assert_eq!(preview.size(FontSlot::Code), applied.size(FontSlot::Code));
         for unfinished in ["", "1", "99", "abc"] {
             typed[2] = unfinished.into();
-            let preview = preview_fonts(&applied, None, &typed);
+            let preview = preview_fonts(&applied, None, &typed, &lines);
             assert_eq!(
                 preview.size(FontSlot::Terminal),
                 applied.size(FontSlot::Terminal)
             );
+        }
+    }
+
+    #[test]
+    fn only_a_valid_typed_line_height_previews_and_only_its_slot() {
+        let mut applied = Fonts::default();
+        applied.set_line_height(FontSlot::Terminal, Some(1.6));
+        let sizes = texts(&applied);
+        let mut typed = line_texts(&applied);
+        assert_eq!(typed, ["", "1.6"]);
+        typed[0] = "1.5".into();
+        let preview = preview_fonts(&applied, None, &sizes, &typed);
+        assert_eq!(preview.line_height(FontSlot::Code), Some(1.5));
+        assert_eq!(preview.line_height(FontSlot::Terminal), Some(1.6));
+        assert_eq!(preview.size(FontSlot::Code), applied.size(FontSlot::Code));
+        // Blank, half typed or wrong keeps the applied line height until
+        // it is committed.
+        for unfinished in ["", "1.", "3", "abc"] {
+            typed[1] = unfinished.into();
+            let preview = preview_fonts(&applied, None, &sizes, &typed);
+            assert_eq!(
+                preview.line_height(FontSlot::Terminal),
+                Some(1.6),
+                "{unfinished:?}"
+            );
+            assert_eq!(preview.line_height(FontSlot::Code), Some(1.5));
         }
     }
 
@@ -930,6 +1173,24 @@ mod tests {
         let size_change = Change::Size(FontSlot::Terminal, 13.);
         let undone = size_change.revert(&undone);
         assert_eq!(undone, Fonts::default());
+    }
+
+    #[test]
+    fn undoing_a_line_height_puts_back_only_that_slot() {
+        let mut fonts = Fonts::default();
+        fonts.set_line_height(FontSlot::Code, Some(1.5));
+        let code_change = Change::LineHeight(FontSlot::Code, None);
+        // Later, unrelated changes survive undoing the earlier one.
+        fonts.set_line_height(FontSlot::Terminal, Some(2.));
+        fonts.set_size(FontSlot::Code, 16.);
+        let undone = code_change.revert(&fonts);
+        assert_eq!(undone.line_height(FontSlot::Code), None);
+        assert_eq!(undone.line_height(FontSlot::Terminal), Some(2.));
+        assert_eq!(undone.size(FontSlot::Code), 16.);
+        let terminal_change = Change::LineHeight(FontSlot::Terminal, Some(1.8));
+        let undone = terminal_change.revert(&undone);
+        assert_eq!(undone.line_height(FontSlot::Terminal), Some(1.8));
+        assert_eq!(undone.line_height(FontSlot::Code), None);
     }
 
     #[test]
@@ -952,6 +1213,15 @@ mod tests {
         assert_eq!(
             Change::Size(FontSlot::Terminal, 13.).message(&fonts),
             "Terminal font size changed to 15.5 px. Click to undo."
+        );
+        fonts.set_line_height(FontSlot::Code, Some(1.5));
+        assert_eq!(
+            Change::LineHeight(FontSlot::Code, None).message(&fonts),
+            "Code line height changed to 1.5. Click to undo."
+        );
+        assert_eq!(
+            Change::LineHeight(FontSlot::Terminal, Some(1.8)).message(&fonts),
+            "Terminal line height reset to default. Click to undo."
         );
     }
 

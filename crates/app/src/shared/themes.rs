@@ -821,6 +821,16 @@ impl FontSlot {
         }
     }
 
+    /// The key of the slot's line height in the app's settings file; the
+    /// interface has none (see [`FontSlot::has_size`]).
+    pub fn line_height_key(self) -> Option<&'static str> {
+        match self {
+            FontSlot::Interface => None,
+            FontSlot::Code => Some("codeLineHeight"),
+            FontSlot::Terminal => Some("terminalLineHeight"),
+        }
+    }
+
     /// The size, in px at 100 % zoom, the app used before sizes were chosen;
     /// the interface's is the rem at 100 %, and never changes.
     pub fn default_size(self) -> f32 {
@@ -855,6 +865,12 @@ pub fn read_fonts(path: &Path) -> Fonts {
             .and_then(fonts::normalize_size)
             .unwrap_or_else(|| slot.default_size());
         fonts.set_size(slot, size);
+        let line_height = slot
+            .line_height_key()
+            .and_then(|key| read_key(path, key))
+            .and_then(|v| v.as_f64())
+            .and_then(fonts::normalize_line_height);
+        fonts.set_line_height(slot, line_height);
     }
     fonts
 }
@@ -876,6 +892,19 @@ pub fn write_fonts(path: &Path, fonts: &Fonts) -> std::io::Result<()> {
             Some(size) => object.insert(slot.size_key().to_string(), Value::from(size)),
             None => object.remove(slot.size_key()),
         };
+        if let Some(key) = slot.line_height_key() {
+            match fonts
+                .line_height(slot)
+                .and_then(|v| fonts::normalize_line_height(f64::from(v)))
+            {
+                // Rounded as an f64, so 1.6 is written as 1.6, not 1.600000023841858.
+                Some(value) => object.insert(
+                    key.to_string(),
+                    Value::from((f64::from(value) * 100.).round() / 100.),
+                ),
+                None => object.remove(key),
+            };
+        }
     }
     write_settings(path, object)
 }
@@ -1034,6 +1063,10 @@ pub struct Fonts {
     /// interface has no size of its own (see [`FontSlot::has_size`]).
     pub code_size: Option<f32>,
     pub terminal_size: Option<f32>,
+    /// Line heights as a multiple of the size; `None` is each surface's own
+    /// default. The interface has none.
+    pub code_line_height: Option<f32>,
+    pub terminal_line_height: Option<f32>,
 }
 
 impl Fonts {
@@ -1067,6 +1100,28 @@ impl Fonts {
         let size = fonts::clamp_size(f64::from(size)).filter(|s| *s != slot.default_size());
         if let Some(stored) = self.size_mut(slot) {
             *stored = size;
+        }
+    }
+
+    /// The chosen line height of `slot`; `None` is the default.
+    pub fn line_height(&self, slot: FontSlot) -> Option<f32> {
+        match slot {
+            FontSlot::Interface => None,
+            FontSlot::Code => self.code_line_height,
+            FontSlot::Terminal => self.terminal_line_height,
+        }
+    }
+
+    /// Choose the line height of `slot`. Out of range and the terminal's
+    /// default both mean the default; the interface ignores this.
+    pub fn set_line_height(&mut self, slot: FontSlot, value: Option<f32>) {
+        let value = value
+            .and_then(|v| fonts::normalize_line_height(f64::from(v)))
+            .filter(|v| slot != FontSlot::Terminal || *v != fonts::DEFAULT_TERMINAL_LINE_HEIGHT);
+        match slot {
+            FontSlot::Interface => {}
+            FontSlot::Code => self.code_line_height = value,
+            FontSlot::Terminal => self.terminal_line_height = value,
         }
     }
 
@@ -1860,6 +1915,68 @@ mod tests {
         assert_eq!(fonts.size(FontSlot::Code), 13.);
         assert_eq!(fonts.size(FontSlot::Terminal), 13.);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn line_heights_persist_for_code_and_terminal_and_default_removes_the_key() {
+        let dir = scratch("fonts-line-height");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"keep": 1}"#).unwrap();
+        let mut fonts = read_fonts(&path);
+        assert_eq!(fonts.line_height(FontSlot::Code), None);
+        assert_eq!(fonts.line_height(FontSlot::Terminal), None);
+        fonts.set_line_height(FontSlot::Code, Some(1.6));
+        fonts.set_line_height(FontSlot::Terminal, Some(1.8));
+        write_fonts(&path, &fonts).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["keep"], 1);
+        assert_eq!(
+            value["codeLineHeight"].as_f64().map(|v| v as f32),
+            Some(1.6)
+        );
+        assert_eq!(
+            value["terminalLineHeight"].as_f64().map(|v| v as f32),
+            Some(1.8)
+        );
+        assert_eq!(read_fonts(&path), fonts);
+        fonts.set_line_height(FontSlot::Code, None);
+        fonts.set_line_height(FontSlot::Terminal, None);
+        write_fonts(&path, &fonts).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"keep": 1}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_persisted_line_heights_fall_back_to_the_defaults() {
+        let dir = scratch("fonts-bad-line-height");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"codeLineHeight": "tall", "terminalLineHeight": 9, "interfaceLineHeight": 2}"#,
+        )
+        .unwrap();
+        let fonts = read_fonts(&path);
+        assert_eq!(fonts, Fonts::default());
+        assert_eq!(fonts.line_height(FontSlot::Interface), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn line_heights_belong_to_code_and_terminal_only() {
+        let mut fonts = Fonts::default();
+        // The interface has no line height of its own.
+        fonts.set_line_height(FontSlot::Interface, Some(2.));
+        assert_eq!(fonts, Fonts::default());
+        // Out of range is the default; the terminal's own default is unset.
+        fonts.set_line_height(FontSlot::Code, Some(9.));
+        assert_eq!(fonts.line_height(FontSlot::Code), None);
+        fonts.set_line_height(FontSlot::Terminal, Some(1.3));
+        assert_eq!(fonts, Fonts::default());
+        fonts.set_line_height(FontSlot::Code, Some(1.234));
+        assert_eq!(fonts.line_height(FontSlot::Code), Some(1.23));
+        assert_eq!(fonts.line_height(FontSlot::Terminal), None);
+        assert_eq!(fonts.size(FontSlot::Code), 13.);
     }
 
     #[test]

@@ -389,6 +389,32 @@ static TERMINAL_FONT: RwLock<Option<SharedString>> = RwLock::new(None);
 static CODE_SIZE: AtomicU32 = AtomicU32::new(gentle_core::fonts::DEFAULT_CODE_SIZE.to_bits());
 static TERMINAL_SIZE: AtomicU32 =
     AtomicU32::new(gentle_core::fonts::DEFAULT_TERMINAL_SIZE.to_bits());
+/// The chosen code and terminal line heights (f32 bits), set by
+/// `apply_theme`; `0` is no choice: each surface keeps its own default.
+static CODE_LINE_HEIGHT: AtomicU32 = AtomicU32::new(0);
+static TERMINAL_LINE_HEIGHT: AtomicU32 = AtomicU32::new(0);
+
+fn chosen_line_height(slot: &AtomicU32) -> Option<f32> {
+    Some(f32::from_bits(slot.load(Ordering::Relaxed))).filter(|v| *v > 0.)
+}
+
+/// The code line height the user chose, as a multiple of the font size;
+/// `None` keeps each code surface's own.
+pub fn code_line_height() -> Option<f32> {
+    chosen_line_height(&CODE_LINE_HEIGHT)
+}
+
+/// The line height of a Markdown code block: the chosen code line height,
+/// else roomy enough to read plain text.
+pub fn code_block_line_height() -> gpui_kit::DefiniteLength {
+    gpui_kit::relative(code_line_height().unwrap_or(1.7))
+}
+
+/// The terminal's line height, as a multiple of its font size.
+pub fn terminal_line_height() -> f32 {
+    chosen_line_height(&TERMINAL_LINE_HEIGHT)
+        .unwrap_or(gentle_core::fonts::DEFAULT_TERMINAL_LINE_HEIGHT)
+}
 
 /// Primary and secondary text sizes shared by the workspace's side panels,
 /// at the default interface and code font sizes.
@@ -491,6 +517,15 @@ pub fn apply_theme(cx: &mut App) {
     let code_size = fonts.size(FontSlot::Code);
     CODE_SIZE.store(code_size.to_bits(), Ordering::Relaxed);
     TERMINAL_SIZE.store(fonts.size(FontSlot::Terminal).to_bits(), Ordering::Relaxed);
+    for (store, slot) in [
+        (&CODE_LINE_HEIGHT, FontSlot::Code),
+        (&TERMINAL_LINE_HEIGHT, FontSlot::Terminal),
+    ] {
+        store.store(
+            fonts.line_height(slot).unwrap_or(0.).to_bits(),
+            Ordering::Relaxed,
+        );
+    }
     let mode = if p.light {
         ThemeMode::Light
     } else {
@@ -1790,7 +1825,7 @@ fn prose_code_block() -> gpui_kit::StyleRefinement {
         .pt(rems(36. / 16.))
         .rounded_lg()
         .border_color(border())
-        .line_height(gpui_kit::relative(1.7))
+        .line_height(code_block_line_height())
 }
 
 /// The code spans' tint: the theme's teal, darker on a light theme.

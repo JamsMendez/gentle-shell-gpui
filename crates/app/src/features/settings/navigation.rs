@@ -259,7 +259,7 @@ impl SettingsPage {
                 "settings-nav-appearance-typography",
                 "settings.nav.appearance.typography",
                 "settings.nav.appearance.typography.description",
-                "font fonts family typeface nerd monospace code terminal interface zoom size scale text reading desk",
+                "font fonts family typeface nerd monospace code terminal interface zoom size scale text reading desk line height spacing leading",
             ),
             Self::AppearanceThemes => (
                 C::Appearance,

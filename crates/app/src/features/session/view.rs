@@ -551,7 +551,9 @@ impl SessionView {
                                                             .border_1()
                                                             .border_color(ui::border())
                                                             .pt(rems(14. / 16.))
-                                                            .line_height(relative(1.7)),
+                                                            .line_height(
+                                                                ui::code_block_line_height(),
+                                                            ),
                                                     ),
                                                 )
                                                 .code_block_actions(|_, _, _| div()),

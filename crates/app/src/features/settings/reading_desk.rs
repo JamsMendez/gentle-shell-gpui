@@ -1,6 +1,6 @@
 //! Configuration › Appearance › Reading Desk: a collapsible specimen of the
 //! fonts. It draws the applied fonts, or the family under the open picker's
-//! cursor and any size being typed, only inside this panel: trying a font
+//! cursor and any size or line height being typed, only inside this panel: trying a font
 //! here never applies, saves or re-renders anything else. The tiles follow the theme library's cards: a framed preview
 //! in the theme's own terminal colors over a caption row.
 
@@ -47,6 +47,8 @@ struct Spec {
     size: Pixels,
     /// The size as the user typed it (at 100 % zoom), for the caption.
     points: f32,
+    /// The chosen line height, a multiple of the size; `None` is the default.
+    line_height: Option<f32>,
     zoom: f32,
 }
 
@@ -107,6 +109,7 @@ fn desk_tiles(fonts: &Fonts, default_interface: &SharedString, zoom: f32, cx: &A
         family: effective_family(fonts, slot, default_interface),
         size: px(fonts.size(slot) * zoom),
         points: fonts.size(slot),
+        line_height: fonts.line_height(slot),
         zoom,
     };
     h_flex()
@@ -148,7 +151,9 @@ fn tile(spec: &Spec, glyphs: &'static str, accessory: Option<Div>, preview: Div,
                 .font_family(ui::mono())
                 .text_size(ui::code_rems(12.))
                 // The interface text follows Interface size, not a size of its own.
-                .child(if spec.slot.has_size() {
+                .child(if let Some(line_height) = spec.line_height {
+                    format!("{} px · {line_height}×", trim(spec.points))
+                } else if spec.slot.has_size() {
                     format!("{} px", trim(spec.points))
                 } else {
                     format!("{:.0} %", spec.zoom * 100.)
@@ -197,7 +202,8 @@ fn tile(spec: &Spec, glyphs: &'static str, accessory: Option<Div>, preview: Div,
                         .flex_none()
                         .overflow_hidden()
                         .text_size(spec.size)
-                        .line_height(spec.size * 1.45)
+                        // An untouched line height keeps the desk's own.
+                        .line_height(spec.size * spec.line_height.unwrap_or(1.45))
                         .child(preview),
                 ),
         )

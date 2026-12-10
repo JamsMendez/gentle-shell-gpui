@@ -39,8 +39,8 @@ use crate::shared::language;
 use crate::shared::ui;
 
 /// Font size and padding in px at 100 %; they follow the interface size.
+/// The line height is the user's (`ui::terminal_line_height`).
 const FONT_SIZE: f32 = 13.;
-const LINE_HEIGHT: f32 = 1.3;
 const PADDING: f32 = 10.;
 
 pub(crate) const INITIAL_GRID: (u16, u16) = (24, 80);
@@ -189,9 +189,10 @@ pub struct TerminalView {
     osc_title: Option<String>,
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
-    /// The cell measured for a font size and family; measured again when the
-    /// interface size or the terminal font changes.
-    cell: Option<(Pixels, SharedString, CellMetrics)>,
+    /// The cell measured for a font size, family and line height; measured
+    /// again when the interface size, the terminal font or its line height
+    /// changes.
+    cell: Option<(Pixels, SharedString, f32, CellMetrics)>,
     selecting: bool,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
@@ -396,7 +397,8 @@ impl TerminalView {
             listener.clone(),
         )));
         let font_size = font_size(window);
-        let metrics = Self::measure_cell(font_size, window);
+        let line_height = ui::terminal_line_height();
+        let metrics = Self::measure_cell(font_size, line_height, window);
         let geometry = Geometry {
             origin: Point::default(),
             cell: metrics.size,
@@ -467,7 +469,7 @@ impl TerminalView {
             osc_title: None,
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
-            cell: Some((font_size, ui::terminal_mono(), metrics)),
+            cell: Some((font_size, ui::terminal_mono(), line_height, metrics)),
             selecting: false,
             scroll_accum: 0.,
             marked: None,
@@ -742,7 +744,7 @@ impl TerminalView {
         }
     }
 
-    fn measure_cell(font_size: Pixels, window: &mut Window) -> CellMetrics {
+    fn measure_cell(font_size: Pixels, line_height: f32, window: &mut Window) -> CellMetrics {
         let text_system = window.text_system();
         let font_id = text_system.resolve_font(&mono_font());
         let advance = |c: char| text_system.advance(font_id, font_size, c).ok();
@@ -752,7 +754,7 @@ impl TerminalView {
             .filter_map(|&c| advance(c).map(|s| s.width))
             .collect();
         CellMetrics {
-            size: size(width, px((f32::from(font_size) * LINE_HEIGHT).round())),
+            size: size(width, px((f32::from(font_size) * line_height).round())),
             monospace: same_advance(width, &probes),
         }
     }
@@ -760,15 +762,18 @@ impl TerminalView {
     fn cell_size(&mut self, window: &mut Window) -> CellMetrics {
         let font_size = font_size(window);
         let family = ui::terminal_mono();
+        let line_height = ui::terminal_line_height();
         match &self.cell {
-            Some((measured, measured_family, cell))
-                if *measured == font_size && *measured_family == family =>
+            Some((measured, measured_family, measured_line, cell))
+                if *measured == font_size
+                    && *measured_family == family
+                    && *measured_line == line_height =>
             {
                 *cell
             }
             _ => {
-                let cell = Self::measure_cell(font_size, window);
-                self.cell = Some((font_size, family, cell));
+                let cell = Self::measure_cell(font_size, line_height, window);
+                self.cell = Some((font_size, family, line_height, cell));
                 cell
             }
         }
