@@ -54,6 +54,7 @@ pub mod prompt_history;
 pub mod provider_brand;
 pub mod questionnaire;
 pub mod quit;
+pub mod raphael;
 pub mod remote_host;
 pub mod remote_machines;
 pub mod remote_path;
