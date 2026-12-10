@@ -99,6 +99,20 @@ pub struct SandboxPage {
     pub csp: String,
 }
 
+/// How a [`WebSurface`] the app serves itself is locked down: a generative
+/// UI [`Sandbox`], or a Ciel scene (`features::ciel`), served from the
+/// embedded scene files on an origin of their own. Both get the same
+/// lockdown; only what they serve and where they may navigate differ.
+#[derive(Clone)]
+pub(crate) enum Isolation {
+    Sandbox(Sandbox),
+    #[expect(
+        dead_code,
+        reason = "the sidebar scene block (odd/tasks/ciel-agent-scene.md T3) loads it"
+    )]
+    Ciel,
+}
+
 /// `path` on the sandbox's origin. WebView2 maps custom schemes to
 /// `http://<scheme>.localhost`.
 pub fn sandbox_url(path: &str) -> String {
@@ -222,8 +236,48 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
     }
 }
 
-/// `builder` locked down for `sandbox` (see [`Sandbox`]).
-fn isolate<'a>(builder: wry::WebViewBuilder<'a>, sandbox: &Sandbox) -> wry::WebViewBuilder<'a> {
+/// `builder` locked down for `isolation` (see [`Isolation`]).
+fn isolate<'a>(builder: wry::WebViewBuilder<'a>, isolation: &Isolation) -> wry::WebViewBuilder<'a> {
+    let builder = match isolation {
+        Isolation::Sandbox(sandbox) => isolate_sandbox(builder, sandbox),
+        Isolation::Ciel => isolate_ciel(builder),
+    };
+    builder
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_permission_handler(|_| wry::PermissionResponse::Deny)
+        .with_incognito(true)
+        .with_devtools(cfg!(debug_assertions))
+}
+
+/// A Ciel scene: the embedded scene files on their own origin, and no
+/// navigation anywhere else. The pages talk to no host.
+fn isolate_ciel(builder: wry::WebViewBuilder<'_>) -> wry::WebViewBuilder<'_> {
+    use crate::features::ciel;
+    let origin = ciel::origin_url("");
+    builder
+        .with_custom_protocol(ciel::SCHEME.into(), move |_, request| {
+            let path = request.uri().path().trim_start_matches('/');
+            let answer = ciel::serve(path);
+            let mut response = wry::http::Response::builder()
+                .status(answer.status)
+                .header("Cache-Control", "no-store")
+                .header("X-Content-Type-Options", "nosniff");
+            if let Some(content_type) = answer.content_type {
+                response = response.header("Content-Type", content_type);
+            }
+            response
+                .body(answer.body)
+                .unwrap_or_else(|_| wry::http::Response::new(Vec::new().into()))
+        })
+        .with_navigation_handler(move |url| url.starts_with(&origin) || url == "about:blank")
+}
+
+/// A generative UI page (see [`Sandbox`]).
+fn isolate_sandbox<'a>(
+    builder: wry::WebViewBuilder<'a>,
+    sandbox: &Sandbox,
+) -> wry::WebViewBuilder<'a> {
     let serve = sandbox.serve.clone();
     let ipc = sandbox.ipc.clone();
     let frames = sandbox.frames.clone();
@@ -251,11 +305,6 @@ fn isolate<'a>(builder: wry::WebViewBuilder<'a>, sandbox: &Sandbox) -> wry::WebV
                 || url == "about:srcdoc"
                 || frames(&url)
         })
-        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_download_started_handler(|_, _| false)
-        .with_permission_handler(|_| wry::PermissionResponse::Deny)
-        .with_incognito(true)
-        .with_devtools(cfg!(debug_assertions))
 }
 
 /// A mouse-down reached GPUI rather than a page: give GPUI the keyboard

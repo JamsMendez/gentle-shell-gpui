@@ -13,6 +13,7 @@ pub mod box_drawing;
 pub mod browser;
 pub mod canvas;
 pub mod chat_width;
+pub mod ciel;
 pub mod command_key;
 pub mod commands;
 pub mod composer_rows;
