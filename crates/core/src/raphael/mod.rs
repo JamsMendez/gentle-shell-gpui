@@ -5,9 +5,10 @@
 //! clock and the edge fade.
 //!
 //! Paint order of one frame ([`Scene::frame`]), from the feature design:
-//! 1. gold nebula and 2. base disc (T3, not here yet),
+//! 1. gold nebula and 2. base disc (CPU rasters, not here yet),
 //! 3. stars ([`stars`]),
-//! 4. glyph rings (T2, not here yet),
+//! 4. glyph-ring delimiters and the gold and blue glyph rings
+//!    ([`glyph_rings`], glyphs from [`script_glyphs`]),
 //! 5. golden hexadecagon ([`hexadecagon`]),
 //! 6. perspective rays ([`rays`]),
 //! 7. central core ([`central_core`]),
@@ -18,13 +19,18 @@ pub mod central_core;
 pub mod clock;
 pub mod edge_fade;
 pub mod frame;
+pub mod glyph_rings;
 pub mod hexadecagon;
 pub mod math;
 pub mod rays;
+pub mod script_glyphs;
 pub mod stars;
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use clock::Clock;
 use frame::{Frame, FrameBuilder};
+use glyph_rings::GlyphRings;
 use rays::InclinedRay;
 use stars::Star;
 
@@ -38,11 +44,23 @@ pub const MINI_RING_RADIUS_FRACTION: f64 = 0.40;
 /// (`glyph-rings.js`); `coreRadius` derives from it.
 pub const GLYPH_RING_BLUE_OUTER_FACTOR: f64 = 2.35;
 
-/// The scene's seeded data, built once.
-#[derive(Clone, Debug)]
+/// The scene's seeded data, built once, plus the glyph rings of the last
+/// short side painted (their layout depends on it, like the JS sprites).
+#[derive(Debug)]
 pub struct Scene {
     stars: Vec<Star>,
     rays: Vec<InclinedRay>,
+    glyph_rings: Mutex<Option<Arc<GlyphRings>>>,
+}
+
+impl Clone for Scene {
+    fn clone(&self) -> Self {
+        Self {
+            stars: self.stars.clone(),
+            rays: self.rays.clone(),
+            glyph_rings: Mutex::new(self.cached_glyph_rings()),
+        }
+    }
 }
 
 impl Default for Scene {
@@ -56,6 +74,7 @@ impl Scene {
         Self {
             stars: stars::seeded_stars(),
             rays: rays::create_foreground_inclined_rays(rays::FOREGROUND_INCLINED_RAY_COUNT),
+            glyph_rings: Mutex::new(None),
         }
     }
 
@@ -67,22 +86,44 @@ impl Scene {
         &self.rays
     }
 
+    fn cached_glyph_rings(&self) -> Option<Arc<GlyphRings>> {
+        self.glyph_rings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The glyph rings for a short side of `min_d`, built on the first frame
+    /// of that size (a few milliseconds) and reused while it lasts; every
+    /// other frame only rotates them.
+    pub fn glyph_rings(&self, min_d: f64) -> Arc<GlyphRings> {
+        let mut cache = self
+            .glyph_rings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(rings) = cache.as_ref().filter(|rings| rings.min_d == min_d) {
+            return Arc::clone(rings);
+        }
+        let rings = Arc::new(GlyphRings::new(min_d));
+        *cache = Some(Arc::clone(&rings));
+        rings
+    }
+
     /// The display list at `ms` milliseconds of scene time for a
     /// `width x height` logical-pixel frame.
     pub fn frame(&self, ms: f64, width: f32, height: f32) -> Frame {
         let clock = Clock::at(ms);
         let mut builder = FrameBuilder::new(width, height);
 
-        // T3 insertion point (design steps 1-2): the gold mini nebula image
-        // and the base disc (`drawMiniSceneBase`, `rgba(1,4,10,0.9)` to the
-        // outer ring's rim, soft to `rim * 1.06`) go here, before the stars.
-        // Both are drawn outside the JS zoom transform, in final pixels.
+        // Design steps 1-2 go here, before the stars: the gold mini nebula
+        // image and the base disc (`drawMiniSceneBase`, `rgba(1,4,10,0.9)`
+        // to the outer ring's rim, soft to `rim * 1.06`). Both are drawn
+        // outside the JS zoom transform, in final pixels.
 
         stars::draw_stars(&mut builder, &self.stars, &clock);
 
-        // T2 insertion point (design step 4): the five ring delimiters, the
-        // gold glyph ring and the blue glyph ring (`drawGlyphRings`, from
-        // `clock.progress`) go here, between the stars and the hexadecagon.
+        let rings = self.glyph_rings(builder.min_side());
+        glyph_rings::draw_glyph_rings(&mut builder, &rings, clock.progress);
 
         hexadecagon::draw_golden_hexadecagon(&mut builder, clock.progress, clock.pulse);
         rays::draw_perspective_rays(&mut builder, &self.rays, clock.phase);
@@ -100,6 +141,13 @@ mod tests {
     fn label(op: &Op) -> &'static str {
         match op {
             Op::Circles { .. } => "stars",
+            Op::Polyline { color, .. } if *color == glyph_rings::GLYPH_RING_DELIMITER_COLOR.0 => {
+                "delimiters"
+            }
+            Op::Stamp {
+                image: ImageId::GlyphRingDelimiterGlow { .. },
+                ..
+            } => "delimiters",
             Op::Polyline { .. } => "hexadecagon",
             Op::Stamp {
                 image: ImageId::HexadecagonGlow { .. },
@@ -120,7 +168,7 @@ mod tests {
                 image: ImageId::HotDiscGlow { .. },
                 ..
             } => "hot",
-            Op::Polygons { .. } => "polygons",
+            Op::Polygons { .. } => "glyphs",
         }
     }
 
@@ -133,6 +181,8 @@ mod tests {
             order,
             [
                 "stars",
+                "delimiters",
+                "glyphs",
                 "hexadecagon",
                 "lines",
                 "bloom",
@@ -167,7 +217,12 @@ mod tests {
                     assert!(*alpha > 0.0);
                 }
                 Op::Stamp { alpha, .. } => assert!(*alpha > 0.0 && *alpha <= 1.0),
-                Op::Polygons { .. } => panic!("no polygons before T2"),
+                Op::Polygons {
+                    polygons, alpha, ..
+                } => {
+                    assert!(polygons.iter().flatten().all(|p| distance(*p) < 98.4));
+                    assert!(*alpha > 0.0 && *alpha <= 1.0);
+                }
             }
         }
         // The stars that stay visible: some fly out of the fade.
@@ -185,6 +240,21 @@ mod tests {
     #[test]
     fn an_empty_frame_paints_nothing() {
         assert!(Scene::new().frame(1000.0, 0.0, 0.0).ops.is_empty());
+    }
+
+    #[test]
+    fn glyph_rings_are_built_once_per_short_side() {
+        let scene = Scene::new();
+        let first = scene.glyph_rings(240.0);
+        assert!(Arc::ptr_eq(&first, &scene.glyph_rings(240.0)));
+        assert!(Arc::ptr_eq(&first, &scene.clone().glyph_rings(240.0)));
+        let wider = scene.glyph_rings(320.0);
+        assert_eq!(wider.min_d, 320.0);
+        assert_eq!(wider.gold.glyphs.len(), 51);
+        // A 240 x 420 frame keeps the 240 rings: only the short side counts.
+        let _ = scene.frame(0.0, 420.0, 240.0);
+        let again = scene.glyph_rings(240.0);
+        assert_eq!(*again, *first);
     }
 
     #[test]

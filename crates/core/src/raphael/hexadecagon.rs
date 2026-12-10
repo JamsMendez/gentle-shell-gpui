@@ -1,5 +1,5 @@
-//! The golden hexadecagon: `coreRadius` (mini branch), the vertices and the
-//! pulse radius (`hexadecagon.js`), and `drawGoldenHexadecagon`
+//! The golden hexadecagon: `coreRadius` (mini branch), `wallpaperCoreRadius`,
+//! the vertices and the pulse radius (`hexadecagon.js`), and `drawGoldenHexadecagon`
 //! (`layers.js`): two chromatic offset copies, the glow, and the white-hot
 //! core stroke, rotating with the clock and breathing with the pulse.
 
@@ -25,6 +25,11 @@ pub const HEXADECAGON_CHROMATIC_COLORS: [(Rgb, f64); 2] = [
     (Rgb::new(255, 214, 110), 0.24),
     (Rgb::new(255, 140, 20), 0.20),
 ];
+/// The wallpaper's margin between the blue ring and the short side's edge.
+pub const GLYPH_SYSTEM_OUTER_MARGIN_PX: f64 = 50.0;
+/// The wallpaper's core radius over the short side when the margin leaves
+/// no room.
+pub const HEXADECAGON_FALLBACK_RADIUS_FACTOR: f64 = 0.168;
 /// `render-loop.js`: the mini main ring's device width in the 288 px window.
 pub const MINI_POLYGON_STROKE_PX: f64 = 0.75;
 
@@ -48,6 +53,16 @@ pub fn hexadecagon_vertices(r: f64, pulse: f64) -> [ScenePoint; HEXADECAGON_SIDE
         let angle = -std::f64::consts::FRAC_PI_2 + index as f64 * TAU / HEXADECAGON_SIDES as f64;
         (angle.cos() * radius, angle.sin() * radius)
     })
+}
+
+/// `wallpaperCoreRadius`: the full wallpaper's hexadecagon radius; the mini
+/// glyph-ring metrics scale against its value at a 1080 px short side.
+pub fn wallpaper_core_radius(min_d: f64) -> f64 {
+    let margin_based = (min_d / 2.0 - GLYPH_SYSTEM_OUTER_MARGIN_PX) / GLYPH_RING_BLUE_OUTER_FACTOR;
+    if margin_based > 0.0 {
+        return margin_based;
+    }
+    min_d * HEXADECAGON_FALLBACK_RADIUS_FACTOR
 }
 
 /// `miniStrokeK`: keeps the main ring at `MINI_POLYGON_STROKE_PX` in the

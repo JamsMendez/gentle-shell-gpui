@@ -87,6 +87,10 @@ pub enum ImageId {
     /// The hot disc's glow (its `shadowBlur`, without the disc); geometry
     /// from [`hot_disc_glow_bake`](super::central_core::hot_disc_glow_bake).
     HotDiscGlow { blur_step: i16 },
+    /// The five glyph-ring delimiters' glow (their `shadowBlur`, without the
+    /// circles), with the edge fade folded in; geometry from
+    /// [`glyph_ring_delimiter_glow_bake`](super::glyph_rings::glyph_ring_delimiter_glow_bake).
+    GlyphRingDelimiterGlow { blur_step: i16, width_step: i16 },
 }
 
 /// One draw call of the display list.
@@ -94,7 +98,10 @@ pub enum ImageId {
 pub enum Op {
     /// Filled circles, one colour, alpha per circle.
     Circles { color: Rgb, circles: Vec<Circle> },
-    /// Filled polygons, one colour and alpha for the whole batch.
+    /// Filled polygons, one colour and alpha for the whole batch. Every
+    /// polygon is convex (a triangle fan from its first vertex fills it);
+    /// where polygons of one batch overlap, the batch is meant to be filled
+    /// once, as the JS nonzero `fill()` of one path does.
     Polygons {
         color: Rgb,
         alpha: f32,
