@@ -490,7 +490,7 @@ fn preset_card(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::fg())
-                        .child(preset.label()),
+                        .child(language::text(cx, preset.label_key())),
                 )
                 .when(preset == LayoutPreset::Expanded, |d| {
                     d.child(ui::chip(default_chip, ui::muted()))
@@ -521,6 +521,26 @@ fn choose_tabs(p: &mut LayoutProfile, layout: TabLayout) {
 
 /// The tabs choices, in the order of their labels.
 const TAB_LAYOUTS: [TabLayout; 2] = [TabLayout::Horizontal, TabLayout::Vertical];
+
+/// Where the Ciel scene shows, as the selector lists it.
+const CIEL_PLACEMENTS: [(gentle_core::ciel::Placement, &str); 4] = [
+    (
+        gentle_core::ciel::Placement::Off,
+        "settings.appearance.layout.ciel_scene_off",
+    ),
+    (
+        gentle_core::ciel::Placement::Left,
+        "settings.appearance.layout.ciel_scene_left",
+    ),
+    (
+        gentle_core::ciel::Placement::Right,
+        "settings.appearance.layout.ciel_scene_right",
+    ),
+    (
+        gentle_core::ciel::Placement::Panel,
+        "settings.appearance.layout.ciel_scene_panel",
+    ),
+];
 
 fn visibility_row(
     id: &'static str,
@@ -580,6 +600,7 @@ impl SettingsView {
         let tabs_hint: SharedString =
             language::text(cx, "settings.appearance.layout.tabs_hint").into();
         let columns = Grid::PAIR.columns(self.preview_fit());
+        let ciel_placement = crate::features::ciel::placement(cx);
 
         section_described(
             IconName::PanelLeft,
@@ -613,7 +634,7 @@ impl SettingsView {
                         .child(format!(
                             "{} {} · {}",
                             language::text(cx, "settings.appearance.layout.editing"),
-                            active.label(),
+                            language::text(cx, active.label_key()),
                             language::text(cx, "settings.appearance.layout.autosaved"),
                         )),
                 )
@@ -764,6 +785,20 @@ impl SettingsView {
             profile.original_controls,
             |p, visible| p.original_controls = visible,
             cx,
+        ))
+        .child(setting(
+            language::text(cx, "settings.appearance.layout.ciel_scene"),
+            Some(language::text(cx, "settings.appearance.layout.ciel_scene_hint").into()),
+            ui::segmented(
+                "layout-ciel-scene",
+                &CIEL_PLACEMENTS.map(|(_, key)| language::text(cx, key)),
+                CIEL_PLACEMENTS
+                    .iter()
+                    .position(|(placement, _)| *placement == ciel_placement),
+                cx.listener(|_, index: &usize, _, cx| {
+                    crate::features::ciel::set_placement(CIEL_PLACEMENTS[*index].0, cx)
+                }),
+            ),
         ))
     }
 

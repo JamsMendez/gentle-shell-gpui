@@ -1067,6 +1067,73 @@ fn unchanged_answer_reuses_segment_plan_on_redraw(cx: &mut TestAppContext) {
     }
 }
 
+/// The Ciel scene follows the turn and its tools, and each change reaches
+/// the window as `ChromeChanged` (the sidebar redraws from it).
+#[gpui::test]
+fn the_ciel_scene_follows_the_turn_and_its_tools(cx: &mut TestAppContext) {
+    use gentle_core::ciel::Scene;
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let seen = changes.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if let super::SessionEvent::ChromeChanged = event {
+                seen.set(seen.get() + 1);
+            }
+        })
+    });
+    assert_eq!(view.read_with(cx, |view, _| view.ciel_scene()), Scene::Idle);
+    let mut feed = |event: Value| {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        let before = changes.get();
+        view.update_in(cx, |view, window, cx| {
+            // Nothing new: the window hears nothing.
+            view.handle_batch(std::iter::empty(), window, cx);
+        });
+        assert_eq!(changes.get(), before);
+        view.read_with(cx, |view, _| view.ciel_scene())
+    };
+    assert_eq!(feed(json!({"type": "agent_start"})), Scene::Processing);
+    let before = changes.get();
+    assert_eq!(
+        feed(
+            json!({"type": "tool_execution_start", "toolCallId": "r1", "toolName": "read", "args": {"path": "a.rs"}})
+        ),
+        Scene::Explorer
+    );
+    assert_eq!(changes.get(), before + 1, "the scene alone changed");
+    assert_eq!(
+        feed(
+            json!({"type": "tool_execution_start", "toolCallId": "b1", "toolName": "bash", "args": {"command": "cargo test"}})
+        ),
+        Scene::Processing
+    );
+    assert_eq!(changes.get(), before + 2);
+    feed(json!({"type": "tool_execution_end", "toolCallId": "b1", "result": {"content": []}}));
+    feed(json!({"type": "tool_execution_end", "toolCallId": "r1", "result": {"content": []}}));
+    feed(json!({"type": "agent_end"}));
+    assert_eq!(
+        feed(json!({"type": "agent_settled", "aborted": false})),
+        Scene::Idle
+    );
+    // Still running a read when the backend exits: idle.
+    feed(json!({"type": "agent_start"}));
+    assert_eq!(
+        feed(
+            json!({"type": "tool_execution_start", "toolCallId": "r2", "toolName": "read", "args": {}})
+        ),
+        Scene::Explorer
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(Some(1))], window, cx);
+    });
+    assert_eq!(view.read_with(cx, |view, _| view.ciel_scene()), Scene::Idle);
+}
+
 #[gpui::test]
 fn segment_cache_evicts_dirty_suffix_and_clears_on_reset(cx: &mut TestAppContext) {
     use pi_rpc::Incoming;
@@ -7414,4 +7481,100 @@ fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
     let finished: Vec<Value> = (0..12).flat_map(pair).collect();
     snapshot(cx, "d", &finished);
     assert!(kept(cx));
+}
+
+/// An extension's `notify` reach the user unasked only when it failed:
+/// a warning or an info message interrupts nothing (a running `/`
+/// command's result card and a usage limit's chip still carry them),
+/// with neither a toast nor a row behind the bell.
+#[gpui::test]
+fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut TestAppContext) {
+    use gentle_core::transcript::NoticeLevel;
+    use pi_rpc::Incoming;
+
+    use super::SessionEvent;
+
+    let (view, cx) = rooted_tab(cx);
+    let shown: Rc<RefCell<Vec<NoticeLevel>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen = shown.clone();
+    let _bell = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event, _| {
+            if let SessionEvent::Notice { level, .. } = event {
+                seen.borrow_mut().push(*level);
+            }
+        })
+    });
+    let notify = |id: &str, message: &str, level: &str| {
+        Incoming::Ui(UiRequest {
+            id: id.into(),
+            timeout: None,
+            method: UiMethod::Notify {
+                message: message.into(),
+                notify_type: Some(level.into()),
+            },
+        })
+    };
+    let deliver = |cx: &mut VisualTestContext, incoming: Incoming| {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([incoming], window, cx);
+        });
+        cx.run_until_parked();
+    };
+
+    // A `/` command is running: what the extension says belongs to it.
+    view.update(cx, |view, _| {
+        view.capture = Some(super::builtins::Capture::new(1, "/gentle:doctor"));
+    });
+    let before = warnings(cx);
+
+    let capture = "[engram] background capture to /observations/passive failed: \
+                   gentle-engram could not confirm the write after 3000ms";
+    deliver(cx, notify("ui-1", capture, "warning"));
+    assert_eq!(warnings(cx), before, "a warning is worth no toast");
+    assert!(shown.borrow().is_empty(), "nor a row behind the bell");
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.capture.as_ref().expect("the command runs").notices,
+            vec![(NoticeLevel::Warning, capture.to_string())],
+            "the command's result card still gathers it"
+        );
+    });
+
+    // A usage limit stays the composer's chip: no toast, no bell, no card.
+    deliver(
+        cx,
+        notify(
+            "ui-2",
+            "Claude rate limit warning: 51% used (seven_day)",
+            "info",
+        ),
+    );
+    assert_eq!(warnings(cx), before);
+    assert!(shown.borrow().is_empty());
+    view.read_with(cx, |view, _| {
+        let limit = view.extension.rate_limits.get("seven_day").expect("a chip");
+        assert_eq!(limit.percent, 51);
+        assert_eq!(
+            view.capture
+                .as_ref()
+                .expect("the command runs")
+                .notices
+                .len(),
+            1
+        );
+    });
+
+    // An info message is no interruption either.
+    deliver(cx, notify("ui-3", "Captured to /observations/7", "info"));
+    assert_eq!(warnings(cx), before);
+    assert!(shown.borrow().is_empty());
+
+    // A failure the extension cannot get past still does both.
+    deliver(cx, notify("ui-4", "gentle-engram is not running", "error"));
+    assert_eq!(warnings(cx), before + 1, "a failure still toasts");
+    assert_eq!(
+        *shown.borrow(),
+        vec![NoticeLevel::Error],
+        "and leaves one row behind the bell"
+    );
 }

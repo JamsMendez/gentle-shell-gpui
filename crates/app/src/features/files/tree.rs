@@ -2480,8 +2480,11 @@ impl Render for FileTreeView {
                             .cursor_pointer()
                             .text_color(ui::muted())
                             .hover(|s| s.text_color(ui::fg()))
+                            // Measured: a Ciel scene may sit right under the
+                            // footer, and steps aside from it.
                             .tooltip(move |window, cx| {
-                                Tooltip::new(branches_tip.clone()).build(window, cx)
+                                let tip = Tooltip::new(branches_tip.clone()).build(window, cx);
+                                crate::features::ciel::measured_tooltip(tip, cx)
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_tab(Tab::Branches, window, cx)
@@ -2515,7 +2518,8 @@ impl Render for FileTreeView {
                             })
                             .hover(|s| s.text_color(ui::fg()))
                             .tooltip(move |window, cx| {
-                                Tooltip::new(changes_tip.clone()).build(window, cx)
+                                let tip = Tooltip::new(changes_tip.clone()).build(window, cx);
+                                crate::features::ciel::measured_tooltip(tip, cx)
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_tab(Tab::Changes, window, cx)

@@ -1340,6 +1340,7 @@ pub(super) mod tests {
                         tab_remote_roots: HashMap::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
+                        ciel: Default::default(),
                         closed: Vec::new(),
                         recent_folders: Vec::new(),
                         music: cx.new(|cx| Music::new(window, cx)),
@@ -2288,6 +2289,7 @@ exec /bin/cat >/dev/null
                             tab_remote_roots: HashMap::new(),
                             which_key: None,
                             tab_list: crate::features::workspace::sidebars::TabList::new(cx),
+                            ciel: Default::default(),
                             recent_folders: Vec::new(),
                         };
                         ws.panes.insert(
@@ -2307,6 +2309,7 @@ exec /bin/cat >/dev/null
                                 conversation: 0,
                                 title: "Terminal".into(),
                                 running: false,
+                                scene: gentle_core::ciel::Scene::Idle,
                                 needs_you: false,
                                 todo: None,
                                 _subscriptions: Vec::new(),

@@ -188,6 +188,8 @@ impl Workspace {
     /// One of the sidebar footer's two new-tab tiles: a `surface` button the
     /// height of a field with its icon and label, lifting to `fg` on hover;
     /// the tooltip names the tab and its shortcut.
+    /// Its tooltip is measured where it draws (the sidebar's Ciel scene
+    /// steps aside from it).
     pub(super) fn new_tab_tile(
         id: &'static str,
         icon: IconName,
@@ -209,7 +211,10 @@ impl Workspace {
             .text_size(rems(12.5 / 16.))
             .text_color(ui::muted())
             .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .tooltip(move |window, cx| {
+                let tip = Tooltip::new(tooltip.clone()).build(window, cx);
+                crate::features::ciel::measured_tooltip(tip, cx)
+            })
             .on_click(on_click)
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(Icon::new(icon).small())
@@ -1479,6 +1484,7 @@ pub(super) mod tests {
                         tab_remote_roots: HashMap::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
+                        ciel: Default::default(),
                         closed: Vec::new(),
                         recent_folders: Vec::new(),
                         music: cx.new(|cx| Music::new(window, cx)),
@@ -1627,6 +1633,7 @@ pub(super) mod tests {
                     conversation: 0,
                     title: "notes.md".into(),
                     running: false,
+                    scene: gentle_core::ciel::Scene::Idle,
                     needs_you: false,
                     todo: None,
                     _subscriptions: Vec::new(),

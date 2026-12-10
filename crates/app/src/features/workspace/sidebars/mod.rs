@@ -9,11 +9,13 @@ use crate::shared::button::ActionButton;
 use crate::shared::language;
 
 mod accordion;
+mod ciel;
 mod compact;
 mod keys;
 mod machines;
 mod parts;
 
+pub(super) use ciel::CielBlock;
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
 

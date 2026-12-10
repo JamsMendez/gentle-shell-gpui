@@ -1,0 +1,716 @@
+//! The Ciel scenes (CielScenes pages) the sidebar shows: which scenes
+//! exist, the address each one loads at, which embedded file a request
+//! names, and how a scene's `index.html` is adapted to the app's web view.
+//!
+//! The pages are written for CieLinux (Qt WebEngine): their CSP allows only
+//! `qrc:` sources, and the mini variant's root is opaque black for a
+//! luminance key. Served as they are, every script, style and font would be
+//! blocked; [`rewrite_document`] maps `qrc:` to `'self'` and links the
+//! host stylesheet ([`HOST_STYLE`]) that makes the mini root transparent,
+//! which `style-src 'self'` already allows (no inline style, no hash).
+
+use std::borrow::Cow;
+
+/// A scene the sidebar can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scene {
+    /// The agent's turn runs.
+    Processing,
+    /// The agent runs read-only tools or explores.
+    Explorer,
+    /// The agent waits.
+    Idle,
+}
+
+impl Scene {
+    pub const ALL: [Scene; 3] = [Scene::Processing, Scene::Explorer, Scene::Idle];
+
+    /// The scene's folder name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Scene::Processing => "processing",
+            Scene::Explorer => "explorer",
+            Scene::Idle => "idle",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Scene> {
+        Scene::ALL.into_iter().find(|scene| scene.name() == name)
+    }
+}
+
+/// Key of the app's `settings.json`: where the scene shows ([`Placement`]).
+pub const SETTINGS_KEY: &str = "cielScene";
+
+/// Where the scene block shows: nowhere (the default), at the foot of the
+/// workspaces sidebar, at the very bottom of the right sidebar, or at the
+/// bottom of the active agent's task panel (task list style Panel).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Placement {
+    #[default]
+    Off,
+    Left,
+    Right,
+    Panel,
+}
+
+impl Placement {
+    pub const ALL: [Placement; 4] = [
+        Placement::Off,
+        Placement::Left,
+        Placement::Right,
+        Placement::Panel,
+    ];
+
+    /// The saved value: `"off"`, `"left"`, `"right"` or `"panel"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Placement::Off => "off",
+            Placement::Left => "left",
+            Placement::Right => "right",
+            Placement::Panel => "panel",
+        }
+    }
+
+    /// The saved choice. `true` is the switch this choice replaced, which
+    /// showed the scene in the workspaces sidebar; anything unknown, or
+    /// nothing, is off.
+    pub fn from_json(value: Option<&serde_json::Value>) -> Self {
+        match value {
+            Some(serde_json::Value::Bool(true)) => Placement::Left,
+            Some(serde_json::Value::String(name)) => Placement::ALL
+                .into_iter()
+                .find(|placement| placement.name() == name)
+                .unwrap_or_default(),
+            _ => Placement::Off,
+        }
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::Value::String(self.name().to_string())
+    }
+}
+
+/// The sidebar block's largest side (at 100 % interface size): the mini
+/// scene is a circle as wide as the block's shorter side.
+pub const BLOCK_MAX: f32 = 200.;
+/// Its smallest side: below it the scene isn't worth the room.
+pub const BLOCK_MIN: f32 = 96.;
+/// The room the block takes below its side (its bottom padding).
+pub const BLOCK_PAD: f32 = 8.;
+/// The least the content above keeps (the workspace list, the right
+/// sidebar's panel or the task panel's cards; about five rows): it has
+/// priority, so the block yields first.
+pub const LIST_MIN: f32 = 180.;
+
+/// The side of the sidebar's scene block, at 100 % interface size, or
+/// `None` when it doesn't fit. `width` is the room across, inside the
+/// block's padding; `list_room` the height the content above (the
+/// workspace list, or the right sidebar's panel) would have without the
+/// block. Measured against the room without the block, the
+/// answer doesn't flip once the block takes its share.
+pub fn block_side(width: f32, list_room: f32) -> Option<f32> {
+    let side = width.min(BLOCK_MAX);
+    (side >= BLOCK_MIN && list_room - side - BLOCK_PAD >= LIST_MIN).then_some(side)
+}
+
+/// What an agent tab is doing, as far as its scene cares: whether its turn
+/// runs, and how many of the tool calls still running only explore
+/// ([`is_exploring_tool`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentActivity {
+    pub turn_running: bool,
+    pub running_tools: usize,
+    pub exploring_tools: usize,
+}
+
+impl AgentActivity {
+    /// The activity a conversation shows: its turn, and the tool items
+    /// still [`ToolStatus::Running`](crate::transcript::ToolStatus).
+    pub fn of(transcript: &crate::transcript::Transcript) -> Self {
+        use crate::transcript::{Item, ToolStatus};
+        let mut activity = AgentActivity {
+            turn_running: transcript.running,
+            ..AgentActivity::default()
+        };
+        // Running calls are the latest ones: stop once all were seen.
+        let mut left = transcript.running_tools();
+        for item in transcript.items.iter().rev() {
+            if left == 0 {
+                break;
+            }
+            if let Item::Tool {
+                name,
+                args,
+                status: ToolStatus::Running,
+                ..
+            } = item
+            {
+                left -= 1;
+                activity.running_tools += 1;
+                if is_exploring_tool(name, args) {
+                    activity.exploring_tools += 1;
+                }
+            }
+        }
+        activity
+    }
+}
+
+/// The scene an agent shows: [`Scene::Idle`] while it waits (no turn runs,
+/// which includes a backend that is not running or exited);
+/// [`Scene::Explorer`] while its turn runs only exploring tools (at least
+/// one, every one [`is_exploring_tool`]); [`Scene::Processing`] while its
+/// turn runs anything else, or no tool (the model thinks or writes).
+pub fn scene_for(activity: &AgentActivity) -> Scene {
+    if !activity.turn_running {
+        Scene::Idle
+    } else if activity.running_tools > 0 && activity.exploring_tools == activity.running_tools {
+        Scene::Explorer
+    } else {
+        Scene::Processing
+    }
+}
+
+/// Whether a tool call only explores: the read-only `read`, `grep`, `find`
+/// and `ls` (also namespaced, `server__read`), or a `subagent_run` whose
+/// `agent` names an explorer (`explore`, `gentle-ai-explore`).
+pub fn is_exploring_tool(name: &str, args: &serde_json::Value) -> bool {
+    let name = name.rsplit("__").next().unwrap_or(name);
+    match name {
+        "read" | "grep" | "find" | "ls" => true,
+        "subagent_run" => args["agent"]
+            .as_str()
+            .is_some_and(|agent| agent.to_ascii_lowercase().contains("explore")),
+        _ => false,
+    }
+}
+
+/// The folder every scene shares (alert overlay, fonts, host stylesheet).
+pub const SHARED: &str = "shared";
+
+/// Where the host stylesheet is served from.
+pub const HOST_STYLE_PATH: &str = "shared/host.css";
+
+/// The host stylesheet: the mini variant's root shows what is behind the
+/// page instead of the luminance key's black.
+pub const HOST_STYLE: &str = "html.scene-mini{background:transparent!important}\n";
+
+/// The `<link>` [`rewrite_document`] adds to a scene's head (relative to
+/// `<scene>/index.html`).
+pub const HOST_STYLE_LINK: &str = r#"<link rel="stylesheet" href="../shared/host.css" />"#;
+
+/// The path (relative to the scene origin) a scene loads at: its mini
+/// variant at 30 frames per second.
+pub fn scene_path(scene: Scene) -> String {
+    format!("{}/index.html?variant=mini&fps=30", scene.name())
+}
+
+/// The Content-Type of a servable file, by extension.
+pub fn content_type(path: &str) -> Option<&'static str> {
+    let extension = path.rsplit_once('.')?.1;
+    Some(match extension {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "ttf" => "font/ttf",
+        _ => return None,
+    })
+}
+
+/// `path` (a request's path, without its leading `/`, query or fragment)
+/// when it names a servable scene file: under a known scene's folder or
+/// [`SHARED`], plain segments only (no empty, dot or dot-dot segments, no
+/// backslashes, colons or escapes) and a known file type. `None` otherwise.
+pub fn resolve(path: &str) -> Option<&str> {
+    if path.is_empty() || path.starts_with('/') {
+        return None;
+    }
+    let plain = |segment: &str| {
+        !segment.is_empty()
+            && !segment.starts_with('.')
+            && !segment.contains(['\\', ':', '%', '?', '#'])
+    };
+    let mut segments = path.split('/');
+    let root = segments.next()?;
+    if root != SHARED && Scene::from_name(root).is_none() {
+        return None;
+    }
+    let mut rest = 0;
+    for segment in segments {
+        if !plain(segment) {
+            return None;
+        }
+        rest += 1;
+    }
+    (rest > 0 && content_type(path).is_some()).then_some(path)
+}
+
+/// `path` is a scene's page (`<scene>/index.html`), which is rewritten.
+pub fn is_scene_document(path: &str) -> bool {
+    path.strip_suffix("/index.html")
+        .is_some_and(|scene| Scene::from_name(scene).is_some())
+}
+
+/// A scene page adapted to the app: the first CSP meta tag's `qrc:`
+/// sources become `'self'` (every other directive untouched), and the head
+/// links [`HOST_STYLE_PATH`] once. Every other byte is kept.
+pub fn rewrite_document(html: &str) -> String {
+    let mut out = rewrite_csp(html);
+    if !out.contains(HOST_STYLE_LINK) {
+        let at = find_ignore_case(&out, "</head>").unwrap_or(0);
+        out.insert_str(at, HOST_STYLE_LINK);
+    }
+    out
+}
+
+/// `html` with the first CSP meta tag's `content` rewritten.
+fn rewrite_csp(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(start) = lower[from..].find("<meta").map(|at| from + at) {
+        let end = lower[start..]
+            .find('>')
+            .map_or(lower.len(), |at| start + at);
+        let tag = &lower[start..end];
+        if tag.contains("http-equiv=\"content-security-policy\"")
+            && let Some(open) = tag.find("content=\"").map(|at| start + at + 9)
+            && let Some(close) = lower[open..end].find('"').map(|at| open + at)
+        {
+            let policy = replace_qrc(&html[open..close]);
+            return format!("{}{}{}", &html[..open], policy, &html[close..]);
+        }
+        from = end;
+    }
+    html.to_string()
+}
+
+/// Every `qrc:` source in `policy` (not part of a longer word) as `'self'`.
+fn replace_qrc(policy: &str) -> String {
+    let mut out = String::with_capacity(policy.len());
+    let mut rest = policy;
+    while let Some(at) = rest.find("qrc:") {
+        let joined = rest[..at]
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back())
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+        out.push_str(&rest[..at]);
+        out.push_str(if joined { "qrc:" } else { "'self'" });
+        rest = &rest[at + 4..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The byte offset of `needle` (ASCII) in `haystack`, ignoring ASCII case.
+fn find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack.to_ascii_lowercase().find(needle)
+}
+
+/// One answer of the scene origin.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Response<'a> {
+    pub status: u16,
+    pub content_type: Option<&'static str>,
+    pub body: Cow<'a, [u8]>,
+}
+
+impl Response<'_> {
+    fn not_found() -> Self {
+        Response {
+            status: 404,
+            content_type: None,
+            body: Cow::Borrowed(&[]),
+        }
+    }
+}
+
+/// The scene origin's answer to `path` (without its leading `/`), reading
+/// embedded files through `file`: the host stylesheet, a rewritten scene
+/// page, any other servable file as it is, or a 404.
+pub fn respond<'a>(path: &str, file: impl Fn(&str) -> Option<&'a [u8]>) -> Response<'a> {
+    let Some(path) = resolve(path) else {
+        return Response::not_found();
+    };
+    let content_type = content_type(path);
+    if path == HOST_STYLE_PATH {
+        return Response {
+            status: 200,
+            content_type,
+            body: Cow::Borrowed(HOST_STYLE.as_bytes()),
+        };
+    }
+    let Some(bytes) = file(path) else {
+        return Response::not_found();
+    };
+    let body = if is_scene_document(path) {
+        Cow::Owned(rewrite_document(&String::from_utf8_lossy(bytes)).into_bytes())
+    } else {
+        Cow::Borrowed(bytes)
+    };
+    Response {
+        status: 200,
+        content_type,
+        body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::Transcript;
+    use serde_json::json;
+
+    fn start(id: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": args})
+    }
+
+    fn end(id: &str) -> serde_json::Value {
+        json!({"type": "tool_execution_end", "toolCallId": id, "result": {"content": []}})
+    }
+
+    fn scene_of(transcript: &Transcript) -> Scene {
+        scene_for(&AgentActivity::of(transcript))
+    }
+
+    #[test]
+    fn exploring_tools_are_the_read_only_ones_and_explore_helpers() {
+        for name in [
+            "read",
+            "grep",
+            "find",
+            "ls",
+            "server__read",
+            "mcp__fs__grep",
+        ] {
+            assert!(is_exploring_tool(name, &json!({})), "{name}");
+        }
+        for agent in ["explore", "gentle-ai-explore", "Explorer"] {
+            assert!(
+                is_exploring_tool("subagent_run", &json!({"agent": agent})),
+                "{agent}"
+            );
+        }
+        for (name, args) in [
+            ("bash", json!({"command": "ls"})),
+            ("edit", json!({})),
+            ("write", json!({})),
+            ("codegraph", json!({})),
+            ("todo", json!({})),
+            ("reader", json!({})),
+            ("subagent_run", json!({"agent": "gentle-ai-worker"})),
+            ("subagent_run", json!({})),
+            ("subagent_status", json!({"agent": "explore"})),
+            ("", json!({})),
+        ] {
+            assert!(!is_exploring_tool(name, &args), "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn scene_follows_the_turn_and_its_running_tools() {
+        let idle = AgentActivity::default();
+        assert_eq!(scene_for(&idle), Scene::Idle);
+        let thinking = AgentActivity {
+            turn_running: true,
+            ..idle
+        };
+        assert_eq!(scene_for(&thinking), Scene::Processing);
+        let exploring = AgentActivity {
+            turn_running: true,
+            running_tools: 2,
+            exploring_tools: 2,
+        };
+        assert_eq!(scene_for(&exploring), Scene::Explorer);
+        let mixed = AgentActivity {
+            exploring_tools: 1,
+            ..exploring
+        };
+        assert_eq!(scene_for(&mixed), Scene::Processing);
+        // Tools reported without a turn (a stale count) never animate.
+        let stale = AgentActivity {
+            turn_running: false,
+            ..exploring
+        };
+        assert_eq!(scene_for(&stale), Scene::Idle);
+    }
+
+    #[test]
+    fn a_turn_moves_through_the_scenes() {
+        let mut t = Transcript::default();
+        assert_eq!(scene_of(&t), Scene::Idle);
+        t.apply(&json!({"type": "agent_start"}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&start("r1", "read", json!({"path": "a.rs"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&start("g1", "grep", json!({"pattern": "x"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        // A read and a shell at once: the agent is at work, not exploring.
+        t.apply(&start("b1", "bash", json!({"command": "cargo test"})));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&end("b1"));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&end("r1"));
+        t.apply(&end("g1"));
+        // Back to the model thinking.
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&start("s1", "subagent_run", json!({"agent": "explore"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&end("s1"));
+        t.apply(&start("u1", "some_unknown_tool", json!({})));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&json!({"type": "agent_end"}));
+        t.apply(&json!({"type": "agent_settled", "aborted": false}));
+        assert_eq!(scene_of(&t), Scene::Idle);
+    }
+
+    #[test]
+    fn a_backend_gone_mid_exploration_is_idle() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&start("r1", "read", json!({})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.interrupt();
+        assert_eq!(scene_of(&t), Scene::Idle);
+    }
+
+    const PAGE: &str = "<!DOCTYPE html>\r\n<html lang=\"en\">\r\n<head>\r\n<meta charset=\"utf-8\" />\r\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src qrc:; style-src qrc:; font-src qrc:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'\" />\r\n<title>CieLinux processing scene</title>\r\n<link rel=\"stylesheet\" href=\"styles.css\" />\r\n</head>\r\n<body>\r\n<script src=\"js/main.js\"></script>\r\n</body>\r\n</html>\r\n";
+
+    #[test]
+    fn rewrite_maps_every_qrc_source_to_self_and_keeps_the_rest() {
+        let out = rewrite_document(PAGE);
+        assert!(!out.contains("qrc:"));
+        assert!(out.contains(
+            "content=\"default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'\""
+        ));
+    }
+
+    #[test]
+    fn rewrite_links_the_host_stylesheet_once_in_the_head() {
+        let out = rewrite_document(PAGE);
+        assert_eq!(out.matches(HOST_STYLE_LINK).count(), 1);
+        assert!(out.contains(&format!("{HOST_STYLE_LINK}</head>")));
+        let again = rewrite_document(&out);
+        assert_eq!(again, out);
+    }
+
+    #[test]
+    fn rewrite_keeps_every_other_byte() {
+        let out = rewrite_document(PAGE);
+        let expected = PAGE
+            .replace("qrc:", "'self'")
+            .replace("</head>", &format!("{HOST_STYLE_LINK}</head>"));
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rewrite_leaves_qrc_outside_the_policy_and_inside_words() {
+        let page = "<head><meta http-equiv=\"content-security-policy\" content=\"script-src qrc: xqrc:\"><script>var a='qrc:';</script></head>";
+        let out = rewrite_document(page);
+        assert!(out.contains("content=\"script-src 'self' xqrc:\""));
+        assert!(out.contains("var a='qrc:';"));
+    }
+
+    #[test]
+    fn scene_paths_are_the_mini_variant_at_30_fps() {
+        assert_eq!(
+            scene_path(Scene::Processing),
+            "processing/index.html?variant=mini&fps=30"
+        );
+        assert_eq!(
+            scene_path(Scene::Explorer),
+            "explorer/index.html?variant=mini&fps=30"
+        );
+        assert_eq!(
+            scene_path(Scene::Idle),
+            "idle/index.html?variant=mini&fps=30"
+        );
+        for scene in Scene::ALL {
+            assert_eq!(Scene::from_name(scene.name()), Some(scene));
+        }
+        assert_eq!(Scene::from_name("raphael"), None);
+    }
+
+    #[test]
+    fn resolve_accepts_scene_and_shared_files() {
+        for path in [
+            "processing/index.html",
+            "explorer/js/main.js",
+            "idle/styles.css",
+            "shared/js/alert-overlay.js",
+            "shared/fonts/ArchivoBlack-Regular.ttf",
+            "shared/host.css",
+        ] {
+            assert_eq!(resolve(path), Some(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_traversal_unknown_scenes_and_absolute_paths() {
+        for path in [
+            "",
+            "/processing/index.html",
+            "processing/../shared/js/alert-overlay.js",
+            "../processing/index.html",
+            "processing/./index.html",
+            "processing//index.html",
+            "processing/.git",
+            "processing\\index.html",
+            "processing/%2e%2e/x.js",
+            "C:/processing/index.html",
+            "processing/c:x.js",
+            "raphael/index.html",
+            "README.md",
+            "processing",
+            "processing/",
+            "shared/fonts/OFL.txt",
+            "processing/index.htm",
+        ] {
+            assert_eq!(resolve(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn content_types_by_extension() {
+        assert_eq!(
+            content_type("a/index.html"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            content_type("a/b.js"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(content_type("a/b.css"), Some("text/css; charset=utf-8"));
+        assert_eq!(content_type("a/b.ttf"), Some("font/ttf"));
+        assert_eq!(content_type("a/b.txt"), None);
+        assert_eq!(content_type("noext"), None);
+    }
+
+    fn files(path: &str) -> Option<&'static [u8]> {
+        match path {
+            "processing/index.html" => Some(PAGE.as_bytes()),
+            "processing/js/main.js" => Some(b"main();"),
+            "explorer/index.htmlx" => Some(b"x"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn respond_rewrites_only_scene_documents() {
+        let page = respond("processing/index.html", files);
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_type, Some("text/html; charset=utf-8"));
+        assert_eq!(page.body.as_ref(), rewrite_document(PAGE).as_bytes());
+
+        let script = respond("processing/js/main.js", files);
+        assert_eq!(script.status, 200);
+        assert_eq!(script.content_type, Some("text/javascript; charset=utf-8"));
+        assert_eq!(script.body.as_ref(), b"main();");
+        assert!(!is_scene_document("processing/js/index.html"));
+        assert!(!is_scene_document("shared/index.html"));
+    }
+
+    #[test]
+    fn respond_serves_the_host_stylesheet() {
+        let style = respond(HOST_STYLE_PATH, files);
+        assert_eq!(style.status, 200);
+        assert_eq!(style.content_type, Some("text/css; charset=utf-8"));
+        assert_eq!(
+            style.body.as_ref(),
+            b"html.scene-mini{background:transparent!important}\n"
+        );
+    }
+
+    #[test]
+    fn respond_is_404_for_anything_else() {
+        for path in [
+            "processing/missing.js",
+            "../processing/index.html",
+            "raphael/index.html",
+            "explorer/index.htmlx",
+            "",
+        ] {
+            let response = respond(path, files);
+            assert_eq!(response.status, 404, "{path}");
+            assert!(response.body.is_empty());
+            assert_eq!(response.content_type, None);
+        }
+    }
+
+    #[test]
+    fn the_placement_is_saved_by_name_and_read_back() {
+        for placement in Placement::ALL {
+            assert_eq!(Placement::from_json(Some(&placement.to_json())), placement);
+        }
+        assert_eq!(Placement::Off.to_json(), json!("off"));
+        assert_eq!(Placement::Left.to_json(), json!("left"));
+        assert_eq!(Placement::Right.to_json(), json!("right"));
+        assert_eq!(Placement::Panel.to_json(), json!("panel"));
+        assert_eq!(
+            Placement::from_json(Some(&json!("right"))),
+            Placement::Right
+        );
+        assert_eq!(
+            Placement::from_json(Some(&json!("panel"))),
+            Placement::Panel
+        );
+        assert_eq!(Placement::ALL.len(), 4);
+        assert_eq!(SETTINGS_KEY, "cielScene");
+    }
+
+    /// The switch this choice replaced saved `true` for the workspaces
+    /// sidebar and `false` for off.
+    #[test]
+    fn the_old_switch_reads_as_the_workspaces_sidebar_or_off() {
+        assert_eq!(Placement::from_json(Some(&json!(true))), Placement::Left);
+        assert_eq!(Placement::from_json(Some(&json!(false))), Placement::Off);
+    }
+
+    #[test]
+    fn the_placement_is_off_when_missing_or_unknown() {
+        assert_eq!(Placement::default(), Placement::Off);
+        assert_eq!(Placement::from_json(None), Placement::Off);
+        for value in [
+            json!("yes"),
+            json!("Left"),
+            json!("Panel"),
+            json!("task-panel"),
+            json!(""),
+            json!(1),
+            json!(null),
+            json!({"placement": "left"}),
+        ] {
+            assert_eq!(
+                Placement::from_json(Some(&value)),
+                Placement::Off,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_block_is_as_wide_as_the_sidebar_up_to_its_largest() {
+        let room = 1000.;
+        assert_eq!(block_side(150., room), Some(150.));
+        assert_eq!(block_side(BLOCK_MAX, room), Some(BLOCK_MAX));
+        assert_eq!(block_side(420., room), Some(BLOCK_MAX));
+    }
+
+    #[test]
+    fn a_sidebar_too_narrow_shows_no_block() {
+        assert_eq!(block_side(BLOCK_MIN, 1000.), Some(BLOCK_MIN));
+        assert_eq!(block_side(BLOCK_MIN - 1., 1000.), None);
+    }
+
+    /// The workspace list keeps at least [`LIST_MIN`] under the block; the
+    /// block yields first.
+    #[test]
+    fn the_list_keeps_its_room_before_the_block_shows() {
+        let side = 180.;
+        let exact = LIST_MIN + side + BLOCK_PAD;
+        assert_eq!(block_side(side, exact), Some(side));
+        assert_eq!(block_side(side, exact - 1.), None);
+        assert_eq!(block_side(side, 0.), None);
+    }
+}

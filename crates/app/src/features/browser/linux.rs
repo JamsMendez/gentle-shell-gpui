@@ -171,7 +171,7 @@ impl NativeView {
         url: &str,
         background: (u8, u8, u8, u8),
         script: Option<&str>,
-        sandbox: Option<&super::Sandbox>,
+        sandbox: Option<&super::Isolation>,
         profile: &Profile,
         relays: super::Relays,
     ) -> Result<Self, String> {

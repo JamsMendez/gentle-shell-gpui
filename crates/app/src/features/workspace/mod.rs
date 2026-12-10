@@ -220,6 +220,9 @@ struct Pane {
     /// refresh it on `SessionEvent::ChromeChanged`, everything on the title poll.
     title: SharedString,
     running: bool,
+    /// The Ciel scene its agent shows (`SessionView::ciel_scene`); idle
+    /// for every other pane.
+    scene: gentle_core::ciel::Scene,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
     /// Its agent's task list, for the ring on its tab.
@@ -259,16 +262,26 @@ impl Pane {
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
-        let (running, needs_you, todo) = self.session.as_ref().map_or((false, false, None), |s| {
-            let s = s.read(cx);
-            (s.is_running(), s.needs_you(), s.todo_brief(cx))
-        });
+        let (running, scene, needs_you, todo) = self.session.as_ref().map_or(
+            (false, gentle_core::ciel::Scene::Idle, false, None),
+            |s| {
+                let s = s.read(cx);
+                (
+                    s.is_running(),
+                    s.ciel_scene(),
+                    s.needs_you(),
+                    s.todo_brief(cx),
+                )
+            },
+        );
         let changed = title != self.title
             || running != self.running
+            || scene != self.scene
             || needs_you != self.needs_you
             || todo != self.todo;
         self.title = title;
         self.running = running;
+        self.scene = scene;
         self.needs_you = needs_you;
         self.todo = todo;
         changed
@@ -677,6 +690,8 @@ pub struct Workspace {
     which_key: Option<which_key::WhichKey>,
     /// The tab sidebar while it is browsed from the keyboard.
     tab_list: sidebars::TabList,
+    /// The Ciel scene at the foot of the expanded sidebar.
+    ciel: sidebars::CielBlock,
     /// Panes and tabs closed, most recent last, to reopen.
     closed: Vec<closed::Closed>,
     /// Folders last opened or closed as workspaces (canonical), most recent
@@ -709,6 +724,18 @@ pub struct Workspace {
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
+    /// A screen's field that took the keyboard can vanish when it closes
+    /// (Profiles' model search when its picker closes, its name field):
+    /// nothing in the window has focus then, so the screen's own handle takes
+    /// the keyboard back and Esc still reaches CloseOverlay.
+    fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.overlay.is_some() {
+                this.focus.focus(window, cx);
+            }
+        })
+    }
+
     /// Restores the saved workspaces. `folder` (the command-line argument)
     /// selects the workspace rooted there, creating it when new; `prompt`
     /// opens in a new agent tab.
@@ -819,6 +846,7 @@ impl Workspace {
             }),
         );
         lifecycle.push(leader::watch_leader_keys(cx.weak_entity(), cx));
+        lifecycle.push(Self::watch_lost_focus(window, cx));
         // The which-key panel follows the window's pending key sequence.
         lifecycle.push(cx.observe_pending_input(window, |this, window, cx| {
             let hint = which_key::pending_hint(window, cx);
@@ -883,6 +911,7 @@ impl Workspace {
             tab_remote_roots: HashMap::new(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
+            ciel: Default::default(),
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
             music,

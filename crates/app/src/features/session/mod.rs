@@ -73,8 +73,8 @@ pub enum SessionEvent {
     },
     /// Something the window chrome shows may have changed: [`SessionView::title`],
     /// [`SessionView::is_running`], [`SessionView::session_file`],
-    /// [`SessionView::conversation`], [`SessionView::cwd`] or
-    /// [`SessionView::model_choices`]. Streaming
+    /// [`SessionView::conversation`], [`SessionView::cwd`],
+    /// [`SessionView::ciel_scene`] or [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
     ChromeChanged,
     /// A message was sent to the agent (and taken), or its reply finished:
@@ -143,6 +143,7 @@ pub enum SessionEvent {
 struct Chrome {
     title: String,
     running: bool,
+    scene: gentle_core::ciel::Scene,
     needs_you: bool,
     session_file: Option<PathBuf>,
     conversation: u64,
@@ -198,6 +199,10 @@ pub struct SessionView {
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
+    /// Where the workspace's Ciel scene draws at the bottom of this tab's
+    /// task panel, while it goes there and this is the active tab's
+    /// focused agent (`features::ciel::PanelSlot`).
+    ciel_slot: Option<crate::features::ciel::PanelSlot>,
     /// Another machine's session this tab follows instead of a backend of
     /// its own: conversation-only, never saved.
     remote: Option<crate::features::remote::SessionRef>,
@@ -527,6 +532,7 @@ impl SessionView {
             canvas: None,
             runs_on: None,
             web_shown: false,
+            ciel_slot: None,
             remote: None,
             reconnecting: false,
             served: None,
@@ -817,6 +823,13 @@ impl SessionView {
         self.transcript.running
     }
 
+    /// The Ciel scene this agent shows, from its turn and the tools it runs
+    /// ([`gentle_core::ciel::scene_for`]). A change emits
+    /// [`SessionEvent::ChromeChanged`].
+    pub fn ciel_scene(&self) -> gentle_core::ciel::Scene {
+        gentle_core::ciel::scene_for(&gentle_core::ciel::AgentActivity::of(&self.transcript))
+    }
+
     /// The backend answered (its model list came back), or it isn't coming
     /// up: it failed to start, exited, or its folder is gone. The window
     /// holds its startup checks until one tab's is, so they don't compete
@@ -861,6 +874,25 @@ impl SessionView {
             self.genui.set_obscured(!shown, cx);
             cx.notify();
         }
+    }
+
+    /// Lend (or take back) the place of the workspace's Ciel scene at the
+    /// bottom of the task panel; the tab draws again when it changes.
+    pub fn set_ciel_slot(
+        &mut self,
+        slot: Option<crate::features::ciel::PanelSlot>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ciel_slot != slot {
+            self.ciel_slot = slot;
+            cx.notify();
+        }
+    }
+
+    /// The task list shows as its Panel (a column or floating beside the
+    /// conversation), as of the last drawn frame.
+    pub fn task_panel_shown(&self) -> bool {
+        self.todo.panel_shown.get()
     }
 
     pub fn composer(&self) -> Entity<TextareaState> {
@@ -1047,6 +1079,7 @@ impl SessionView {
         let chrome = Chrome {
             title: self.title(),
             running: self.is_running(),
+            scene: self.ciel_scene(),
             needs_you: self.needs_you(),
             session_file: self.session_file(),
             conversation: self.conversation,

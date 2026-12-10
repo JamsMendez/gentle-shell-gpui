@@ -13,7 +13,7 @@ use gentle_core::browser::Profile;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Sandbox, native, page_background, pump_interval};
+use super::{Isolation, Sandbox, native, page_background, pump_interval};
 use crate::shared::ui;
 
 thread_local! {
@@ -48,8 +48,9 @@ pub struct WebSurface {
     url: String,
     /// Runs before the page's own scripts, on every load.
     script: Option<String>,
-    /// Set for a page the app serves itself, locked down (see [`Sandbox`]).
-    sandbox: Option<Sandbox>,
+    /// Set for a page the app serves itself, locked down (see
+    /// [`Isolation`]).
+    sandbox: Option<Isolation>,
     /// Where the page keeps its cookies and storage.
     profile: Profile,
     /// An agent drives it: out of sight it keeps its native view (and its
@@ -152,7 +153,19 @@ impl WebSurface {
     /// [`super::sandbox_url`]s).
     pub fn sandboxed(url: String, sandbox: Sandbox) -> Self {
         Self {
-            sandbox: Some(sandbox),
+            sandbox: Some(Isolation::Sandbox(sandbox)),
+            ..Self::new(url, None)
+        }
+    }
+
+    /// A Ciel scene, served from the embedded scene files and locked down
+    /// like a sandbox, starting at `url` (a `features::ciel::scene_url`).
+    /// Its web view has no background: where the mini variant's
+    /// transparent root draws nothing, the app shows through (Windows and
+    /// macOS; on Linux, a child X11 window, it may stay black).
+    pub fn ciel(url: String) -> Self {
+        Self {
+            sandbox: Some(Isolation::Ciel),
             ..Self::new(url, None)
         }
     }
@@ -363,7 +376,12 @@ impl WebSurface {
             popups: self.popups.as_ref().map(|(tx, _)| tx.clone()),
             escapes: self.escapes.clone(),
         };
-        let background = page_background();
+        // A Ciel scene draws on nothing: the sidebar shows around its circle.
+        let background = if matches!(sandbox, Some(Isolation::Ciel)) {
+            (0, 0, 0, 0)
+        } else {
+            page_background()
+        };
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let view = native::NativeView::new(
