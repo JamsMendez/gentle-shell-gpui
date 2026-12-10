@@ -800,6 +800,20 @@ impl SettingsView {
                 }),
             ),
         ))
+        .child(setting(
+            language::text(cx, "settings.appearance.layout.companion_name"),
+            Some(language::text(cx, "settings.appearance.layout.companion_name_hint").into()),
+            div()
+                .debug_selector(|| "layout-companion-name".into())
+                .w(rems(200. / 16.))
+                .max_w_full()
+                .child(super::layout::field(
+                    gpui_kit::component::input::Input::new(&self.companion_name)
+                        .appearance(false)
+                        .small(),
+                    false,
+                )),
+        ))
         .child(self.ciel_sound_row(gentle_core::ciel::Alert::Failed, cx))
         .child(self.ciel_sound_row(gentle_core::ciel::Alert::Warning, cx))
         .when_some(self.ciel_sound_note.clone(), |d, note| {

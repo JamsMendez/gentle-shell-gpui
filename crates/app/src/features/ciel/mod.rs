@@ -8,6 +8,10 @@
 //! the block itself is the workspace's (`workspace::sidebars::ciel`), which
 //! lends a task panel a [`PanelSlot`] to draw it in.
 //!
+//! The person reads it as their Companion: a name they choose in
+//! Configuration (`companionName`; empty: the language's "Companion") shows
+//! in a one-line caption under the scene ([`name_caption`]).
+//!
 //! The alert sounds are the person's own (none ships with the app): a file
 //! picked in Configuration is copied into `ciel-sounds/` next to the app's
 //! `settings.json` (`failed.<ext>`, `warning.<ext>`), its name saved there
@@ -32,11 +36,11 @@ use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, Global, ImageSource,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, RenderImage,
-    Styled as _, Window, WindowId, canvas, div, img,
+    Styled as _, Window, WindowId, canvas, div, img, rems,
 };
 
 use crate::features::browser::WebSurface;
-use crate::shared::themes;
+use crate::shared::{language, themes, ui};
 
 /// Bounds measured during a frame's prepaint, read when it paints or when
 /// the next frame is laid out.
@@ -123,9 +127,49 @@ pub fn still_layer(
     })
 }
 
+/// The debug selector of the companion's name caption under the scene.
+pub const CAPTION_SELECTOR: &str = "ciel-companion-name";
+
+/// The companion's name, one small muted line centered under the scene,
+/// cut with an ellipsis when it doesn't fit; [`ciel::BLOCK_CAPTION`] tall,
+/// as the block's room counts it. Drawn in the GPUI tree, outside the
+/// page's bounds, so it shows whether the page or its still draws.
+pub fn name_caption(cx: &App) -> AnyElement {
+    let name = companion_label(cx);
+    let selector = format!("{CAPTION_SELECTOR}-{name}");
+    div()
+        .debug_selector(|| CAPTION_SELECTOR.into())
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .h(rems(ciel::BLOCK_CAPTION / 16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            div()
+                .debug_selector(move || selector)
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .text_xs()
+                .line_height(rems(ciel::BLOCK_CAPTION / 16.))
+                .text_color(ui::muted())
+                .child(name),
+        )
+        .into_any_element()
+}
+
 struct CielSceneChoice(Placement);
 
 impl Global for CielSceneChoice {}
+
+/// The companion's saved name (`None`: the default).
+#[derive(Clone, Default)]
+struct CompanionName(Option<String>);
+
+impl Global for CompanionName {}
 
 /// The imported alert sounds' names, as saved.
 #[derive(Clone, Default)]
@@ -157,6 +201,7 @@ pub fn init(cx: &mut App) {
     let path = themes::store_path();
     let placement = path.as_deref().map_or(Placement::Off, read);
     cx.set_global(CielSceneChoice(placement));
+    cx.set_global(CompanionName(path.as_deref().and_then(read_name)));
     cx.set_global(
         path.as_deref()
             .map_or_else(CielSounds::default, CielSounds::read),
@@ -184,6 +229,42 @@ pub fn set_placement(placement: Placement, cx: &mut App) {
 #[cfg(test)]
 pub fn set_for_test(placement: Placement, cx: &mut App) {
     cx.set_global(CielSceneChoice(placement));
+}
+
+/// The companion's saved name (`None`: none given, the default shows).
+pub fn companion_name(cx: &App) -> Option<String> {
+    cx.try_global::<CompanionName>()
+        .and_then(|name| name.0.clone())
+}
+
+/// The name the caption shows: the saved one or the interface language's
+/// default ("Companion").
+pub fn companion_label(cx: &App) -> String {
+    let default = language::text(cx, "workspace.companion.default_name");
+    ciel::companion_caption(companion_name(cx).as_deref(), &default).to_string()
+}
+
+/// Name the companion as typed (trimmed, cut to its longest; empty: the
+/// default) and save it; every window redraws.
+pub fn set_companion_name(text: &str, cx: &mut App) {
+    let name = ciel::companion_name(text);
+    // Unchanged (the same name typed again, spaces around it): no write.
+    if companion_name(cx) == name {
+        return;
+    }
+    cx.set_global(CompanionName(name.clone()));
+    cx.refresh_windows();
+    if let Some(path) = themes::store_path()
+        && let Err(err) = write_name(&path, name.as_deref())
+    {
+        eprintln!("gentle-shell-gpui: could not save the companion's name: {err}");
+    }
+}
+
+/// A name a test runs with, without writing the user's settings.
+#[cfg(test)]
+pub fn set_companion_name_for_test(text: &str, cx: &mut App) {
+    cx.set_global(CompanionName(ciel::companion_name(text)));
 }
 
 /// The name of `alert`'s imported sound (`None`: silent).
@@ -336,6 +417,21 @@ fn read(path: &Path) -> Placement {
 /// Save the choice in the settings file at `path`, keeping its other keys.
 fn write(path: &Path, placement: Placement) -> std::io::Result<()> {
     themes::write_key(path, ciel::SETTINGS_KEY, placement.to_json())
+}
+
+/// The companion's name saved in the settings file at `path`.
+fn read_name(path: &Path) -> Option<String> {
+    ciel::saved_companion_name(themes::read_key(path, ciel::COMPANION_NAME_KEY).as_ref())
+}
+
+/// Save the companion's name (`None`: the default) in the settings file at
+/// `path`, keeping its other keys.
+fn write_name(path: &Path, name: Option<&str>) -> std::io::Result<()> {
+    themes::write_key(
+        path,
+        ciel::COMPANION_NAME_KEY,
+        ciel::companion_name_json(name),
+    )
 }
 
 /// Where the tooltips drawn this frame are, per window: a tooltip that may
@@ -621,6 +717,40 @@ mod tests {
         write(&path, Placement::Off).unwrap();
         assert_eq!(read(&path), Placement::Off);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_companions_name_is_saved_and_read_back() {
+        let dir = scratch("name");
+        let path = dir.join("settings.json");
+        assert_eq!(read_name(&path), None, "the default without a file");
+        std::fs::write(&path, r#"{"theme":"Nord"}"#).unwrap();
+        assert_eq!(read_name(&path), None, "the default without the key");
+
+        write_name(&path, Some("Aria")).unwrap();
+        assert_eq!(read_name(&path), Some("Aria".to_string()));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["companionName"], serde_json::json!("Aria"));
+        assert_eq!(saved["theme"], serde_json::json!("Nord"), "other keys stay");
+
+        write_name(&path, None).unwrap();
+        assert_eq!(read_name(&path), None, "cleared: the default again");
+        std::fs::write(&path, r#"{"companionName":"   "}"#).unwrap();
+        assert_eq!(read_name(&path), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn the_caption_names_the_companion_or_says_companion(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            assert_eq!(companion_label(cx), "Companion", "the default");
+            set_companion_name_for_test("  Aria  ", cx);
+            assert_eq!(companion_name(cx), Some("Aria".to_string()));
+            assert_eq!(companion_label(cx), "Aria");
+            set_companion_name_for_test(" ", cx);
+            assert_eq!(companion_label(cx), "Companion", "empty: the default");
+        });
     }
 
     /// A file saved by the switch this choice replaced keeps its meaning.

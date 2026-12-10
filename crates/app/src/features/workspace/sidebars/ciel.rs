@@ -24,6 +24,10 @@
 //!
 //! An alert that shows plays its imported sound once, in the page (see
 //! `features::ciel`); a kind with no sound, or no block drawn, is silent.
+//!
+//! Under the scene, outside the page's bounds, a one-line caption names
+//! the companion (`features::ciel::name_caption`); the block's room counts
+//! it ([`block_room`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -33,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{
     Alert, AlertChange, AlertSignals, BLOCK_PAD, Placement, Scene, StillClock, alert_change,
-    alert_ms, alert_script, block_side, sound_script, still_due,
+    alert_ms, alert_script, block_room, block_side, sound_script, still_due,
 };
 use gpui_kit::{FocusHandle, RenderImage};
 
@@ -123,7 +127,7 @@ fn fit(
         BLOCK_INSET
     };
     let width = f32::from(room.size.width) / scale - 2. * inset;
-    let height = f32::from(room.size.height) / scale + drawn.map_or(0., |side| side + BLOCK_PAD);
+    let height = f32::from(room.size.height) / scale + drawn.map_or(0., block_room);
     block_side(width, height)
 }
 
@@ -584,6 +588,7 @@ impl Workspace {
                         .children(still)
                         .children(surface),
                 )
+                .child(crate::features::ciel::name_caption(cx))
                 .into_any_element(),
         )
     }
@@ -1251,6 +1256,84 @@ mod tests {
             assert!(ws.ciel_page().is_none());
             assert!(!ws.has_ciel_still());
         });
+    }
+
+    const CAPTION: &str = crate::features::ciel::CAPTION_SELECTOR;
+
+    /// The companion's caption sits right under `block`, as wide as it,
+    /// naming it `name` on one centered line.
+    fn assert_caption_under(block: &'static str, name: &str, cx: &mut VisualTestContext) {
+        let scene = cx.debug_bounds(block).expect("the block");
+        let caption = cx.debug_bounds(CAPTION).expect("the name caption");
+        assert!(
+            f32::from(caption.top() - scene.bottom()).abs() <= 1.,
+            "{caption:?} right under {scene:?}"
+        );
+        assert!(
+            f32::from(caption.left() - scene.left()).abs() <= 1.
+                && f32::from(caption.right() - scene.right()).abs() <= 1.,
+            "{caption:?} as wide as {scene:?}"
+        );
+        let selector: &'static str = format!("{CAPTION}-{name}").leak();
+        let text = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("the caption says {name}"));
+        assert!(within(text, caption), "{text:?} inside {caption:?}");
+        let gaps = (text.left() - caption.left()) - (caption.right() - text.right());
+        assert!(
+            f32::from(gaps).abs() <= 1.,
+            "centered: {text:?} in {caption:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_companions_name_shows_under_the_block_in_every_place(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (_workspace, mut cx) = drawn(cx, &folder, Placement::Left);
+        assert_caption_under(LEFT, "Companion", &mut cx);
+
+        cx.update(|_, cx| {
+            crate::features::ciel::set_companion_name_for_test(" Aria ", cx);
+            crate::features::ciel::set_for_test(Placement::Right, cx);
+        });
+        redraw(&mut cx);
+        assert_caption_under(RIGHT, "Aria", &mut cx);
+        assert!(cx.debug_bounds("ciel-companion-name-Companion").is_none());
+    }
+
+    #[gpui::test]
+    fn the_task_panels_block_names_the_companion_under_it(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx, _session) = drawn_agent(cx, &folder, Placement::Panel, 1280.);
+        assert_caption_under(PANEL, "Companion", &mut cx);
+        let panel = cx.debug_bounds("todo-panel").unwrap();
+        let caption = cx.debug_bounds(CAPTION).unwrap();
+        assert!(within(caption, panel), "{caption:?} inside {panel:?}");
+
+        // Named, and covered: the still draws and the caption stays.
+        cx.update(|_, cx| crate::features::ciel::set_companion_name_for_test("Aria", cx));
+        workspace.update(&mut cx, |ws, cx| {
+            ws.set_ciel_still(still());
+            cx.notify();
+        });
+        cover(&mut cx);
+        redraw_more(&mut cx);
+        assert!(cx.debug_bounds(STILL).is_some(), "the still while covered");
+        assert_caption_under(PANEL, "Aria", &mut cx);
+    }
+
+    #[gpui::test]
+    fn a_covered_sidebar_block_keeps_its_caption_under_the_still(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx) = drawn(cx, &folder, Placement::Left);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.set_ciel_still(still());
+            cx.notify();
+        });
+        cover(&mut cx);
+        redraw(&mut cx);
+        assert!(cx.debug_bounds(STILL).is_some(), "the still while covered");
+        assert_caption_under(LEFT, "Companion", &mut cx);
     }
 
     #[gpui::test]

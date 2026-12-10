@@ -245,7 +245,7 @@ impl SettingsPage {
                 "settings-nav-appearance-workspace",
                 "settings.nav.appearance.workspace",
                 "settings.nav.appearance.workspace.description",
-                "window layout presets minimal expanded custom reset tabs vertical horizontal sidebar panels navigator icon rail expand compact right panel title bar utilities original controls composer input style card bar prompt pill soft conversation width full reading task tasks todo todos list checklist plan island chip line panel corner drawer board progress ring tab notices toasts language idioma ciel scene animation sidebar right panel workspaces placement",
+                "window layout presets minimal expanded custom reset tabs vertical horizontal sidebar panels navigator icon rail expand compact right panel title bar utilities original controls composer input style card bar prompt pill soft conversation width full reading task tasks todo todos list checklist plan island chip line panel corner drawer board progress ring tab notices toasts language idioma ciel scene animation companion compañero name nombre sidebar right panel workspaces placement",
             ),
             Self::AppearanceTools => (
                 C::Appearance,
@@ -887,6 +887,7 @@ mod tests {
             ("vertical tabs", SettingsPage::AppearanceWorkspace),
             ("composer", SettingsPage::AppearanceWorkspace),
             ("ciel scene", SettingsPage::AppearanceWorkspace),
+            ("companion name", SettingsPage::AppearanceWorkspace),
             ("ffmpeg", SettingsPage::DevicesDevices),
             ("firefox", SettingsPage::DevicesBrowser),
             ("persona", SettingsPage::AgentsGentleAi),
