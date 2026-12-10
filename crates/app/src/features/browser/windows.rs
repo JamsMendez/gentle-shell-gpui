@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTERROR, IDC_ARROW, LoadCursorW,
     RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetCursor, SetWindowPos, WM_SETCURSOR, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -124,10 +124,19 @@ impl NativeView {
     ) -> Result<Self, String> {
         let owner = host.0;
         register_class();
+        // A Ciel scene's popup has no surface of its own (no redirection
+        // bitmap), so where its transparent page draws nothing the app's
+        // window shows through; every other page keeps an opaque card.
+        let ciel = matches!(sandbox, Some(super::Isolation::Ciel));
+        let ex_style = if ciel {
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP
+        } else {
+            WS_EX_TOOLWINDOW
+        };
         let popup = unsafe {
             let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
             CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                ex_style,
                 CLASS,
                 w!(""),
                 WS_POPUP | WS_CLIPCHILDREN,
@@ -142,15 +151,17 @@ impl NativeView {
             )
             .map_err(|error| format!("The browser could not start: {error}"))?
         };
-        unsafe {
+        if !ciel {
             let corners = DWMWCP_ROUND;
             // Windows 10 has no rounded corners; the call just fails there.
-            let _ = DwmSetWindowAttribute(
-                popup,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corners as *const _ as *const c_void,
-                std::mem::size_of_val(&corners) as u32,
-            );
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    popup,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corners as *const _ as *const c_void,
+                    std::mem::size_of_val(&corners) as u32,
+                )
+            };
         }
         // Each profile is a WebView2 user data folder of its own; Private is
         // InPrivate; Shared keeps the default folder every page used before.
@@ -179,7 +190,7 @@ impl NativeView {
         // A Ciel scene is only to look at: disabled (its web view with it),
         // a click on it neither takes the keyboard from the app nor reaches
         // the page.
-        if matches!(sandbox, Some(super::Isolation::Ciel)) {
+        if ciel {
             unsafe {
                 let _ = EnableWindow(popup, false);
             }

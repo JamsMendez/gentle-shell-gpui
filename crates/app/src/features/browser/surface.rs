@@ -160,8 +160,9 @@ impl WebSurface {
 
     /// A Ciel scene, served from the embedded scene files and locked down
     /// like a sandbox, starting at `url` (a `features::ciel::scene_url`).
-    /// Its page shows the surface's opaque background where the mini
-    /// variant's root is transparent.
+    /// Its web view has no background: where the mini variant's
+    /// transparent root draws nothing, the app shows through (Windows and
+    /// macOS; on Linux, a child X11 window, it may stay black).
     pub fn ciel(url: String) -> Self {
         Self {
             sandbox: Some(Isolation::Ciel),
@@ -375,7 +376,12 @@ impl WebSurface {
             popups: self.popups.as_ref().map(|(tx, _)| tx.clone()),
             escapes: self.escapes.clone(),
         };
-        let background = page_background();
+        // A Ciel scene draws on nothing: the sidebar shows around its circle.
+        let background = if matches!(sandbox, Some(Isolation::Ciel)) {
+            (0, 0, 0, 0)
+        } else {
+            page_background()
+        };
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let view = native::NativeView::new(

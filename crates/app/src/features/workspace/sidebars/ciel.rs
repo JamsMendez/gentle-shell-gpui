@@ -164,7 +164,6 @@ impl Workspace {
                         .w_full()
                         .h(rems(side / 16.))
                         .rounded_lg()
-                        .bg(ui::well())
                         .overflow_hidden()
                         // Before the page: by paint, this frame's tooltip
                         // and cards are measured.
