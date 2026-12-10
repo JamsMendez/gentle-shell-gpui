@@ -61,6 +61,63 @@ pub fn clamp_size(size: f64) -> Option<f32> {
     normalize_size(size.clamp(f64::from(MIN_SIZE), f64::from(MAX_SIZE)))
 }
 
+/// Line height limits of the code and terminal text, as a multiple of the
+/// font size.
+pub const MIN_LINE_HEIGHT: f32 = 1.;
+pub const MAX_LINE_HEIGHT: f32 = 2.5;
+/// The terminal's line height before it could be chosen. Code has no single
+/// default: each surface (the editor, Markdown code blocks) keeps its own.
+pub const DEFAULT_TERMINAL_LINE_HEIGHT: f32 = 1.3;
+
+/// A stored line height: finite and within limits, rounded to a hundredth.
+/// Anything else (NaN, zero, negative, out of range) is `None`: the default.
+pub fn normalize_line_height(value: f64) -> Option<f32> {
+    if !value.is_finite()
+        || value < f64::from(MIN_LINE_HEIGHT)
+        || value > f64::from(MAX_LINE_HEIGHT)
+    {
+        return None;
+    }
+    Some(((value * 100.).round() / 100.) as f32)
+}
+
+/// What a line height field's text means.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LineHeightInput {
+    Valid(f32),
+    /// Blank: back to the default.
+    Default,
+    /// Still being typed: `1.`.
+    Incomplete,
+    /// Not a number, or out of range.
+    Invalid,
+}
+
+/// Read a line height typed by the user: digits with an optional decimal
+/// part, within [`MIN_LINE_HEIGHT`]..=[`MAX_LINE_HEIGHT`].
+pub fn parse_line_height(text: &str) -> LineHeightInput {
+    let text = text.trim();
+    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    if text.is_empty() {
+        return LineHeightInput::Default;
+    }
+    if let Some(whole) = text.strip_suffix('.') {
+        return if !whole.is_empty() && digits(whole) {
+            LineHeightInput::Incomplete
+        } else {
+            LineHeightInput::Invalid
+        };
+    }
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty() || !digits(whole) || !digits(fraction) {
+        return LineHeightInput::Invalid;
+    }
+    match text.parse::<f64>().ok().and_then(normalize_line_height) {
+        Some(value) => LineHeightInput::Valid(value),
+        None => LineHeightInput::Invalid,
+    }
+}
+
 /// The families the picker lists for `query`, in order. Names are deduped
 /// (case-insensitively), hidden ones (starting with `.`) dropped and the
 /// rest sorted case-insensitively; a query keeps the fuzzy matches, best
@@ -107,6 +164,39 @@ mod tests {
         assert_eq!(normalize_size(32.), Some(32.));
         for bad in [0., -3., 7.9, 32.1, f64::NAN, f64::INFINITY] {
             assert_eq!(normalize_size(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn stored_line_heights_must_be_finite_and_in_range() {
+        assert_eq!(normalize_line_height(1.5), Some(1.5));
+        assert_eq!(normalize_line_height(1.234), Some(1.23));
+        assert_eq!(normalize_line_height(1.), Some(MIN_LINE_HEIGHT));
+        assert_eq!(normalize_line_height(2.5), Some(MAX_LINE_HEIGHT));
+        for bad in [0., -1.5, 0.99, 2.51, f64::NAN, f64::INFINITY] {
+            assert_eq!(normalize_line_height(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn line_height_text_distinguishes_valid_default_intermediate_and_invalid() {
+        assert_eq!(parse_line_height("1.5"), LineHeightInput::Valid(1.5));
+        assert_eq!(parse_line_height(" 2 "), LineHeightInput::Valid(2.));
+        assert_eq!(parse_line_height("1"), LineHeightInput::Valid(1.));
+        assert_eq!(parse_line_height("2.5"), LineHeightInput::Valid(2.5));
+        assert_eq!(parse_line_height("1.333"), LineHeightInput::Valid(1.33));
+        for blank in ["", "   "] {
+            assert_eq!(
+                parse_line_height(blank),
+                LineHeightInput::Default,
+                "{blank:?}"
+            );
+        }
+        assert_eq!(parse_line_height("1."), LineHeightInput::Incomplete);
+        for bad in [
+            "0", "0.9", "2.6", "3", "abc", "-1.5", "+1.5", ".5", "1.2.3", "NaN", "inf", "1.5x",
+        ] {
+            assert_eq!(parse_line_height(bad), LineHeightInput::Invalid, "{bad:?}");
         }
     }
 

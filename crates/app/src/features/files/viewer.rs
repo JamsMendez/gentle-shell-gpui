@@ -1689,6 +1689,9 @@ impl Render for FileView {
                         .appearance(false)
                         .font_family(ui::mono())
                         .text_size(ui::code_rems(12.5))
+                        .when_some(ui::code_line_height(), |editor, line| {
+                            editor.line_height(relative(line))
+                        })
                         .size_full()
                 };
                 match self.markdown.as_ref() {

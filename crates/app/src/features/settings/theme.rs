@@ -764,7 +764,8 @@ impl SettingsView {
         row.relative().child(self.measure_previews(cx))
     }
 
-    /// Typography: the interface size, the Reading Desk and the fonts.
+    /// Typography: the interface size, the Reading Desk, the fonts and the
+    /// code and terminal line heights.
     pub(super) fn typography_section(&self, cx: &mut Context<Self>) -> Div {
         let size = cx.global::<themes::Themes>().interface_size;
         section(
@@ -775,6 +776,7 @@ impl SettingsView {
         // Above the rows, so a picker opening below never covers it.
         .child(self.reading_desk(cx))
         .children(self.fonts_rows(cx))
+        .children(self.fonts_line_height_rows(cx))
     }
 
     /// Themes: the active one, then the library (a card per theme drawn in
