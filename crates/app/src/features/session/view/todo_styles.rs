@@ -760,15 +760,18 @@ impl SessionView {
 
     /// C: a column beside the conversation, always open: the task list,
     /// then the helpers (subagents) and the background jobs, which leave
-    /// their chips over the composer while it shows.
+    /// their chips over the composer while it shows. With the Ciel scene
+    /// placed in the task panel it opens with nothing listed too, so the
+    /// scene has its place.
     pub(super) fn render_todo_panel(
         &self,
         rem_size: Pixels,
         floats: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let shown =
-            self.todo_panel_has_content() && self.todo_style_now(rem_size, cx) == TodoStyle::Panel;
+        let wanted = self.todo_panel_has_content()
+            || crate::features::ciel::placement(cx) == gentle_core::ciel::Placement::Panel;
+        let shown = wanted && self.todo_style_now(rem_size, cx) == TodoStyle::Panel;
         self.todo.panel_shown.set(shown);
         self.todo.panel_floats.set(floats);
         if !shown {

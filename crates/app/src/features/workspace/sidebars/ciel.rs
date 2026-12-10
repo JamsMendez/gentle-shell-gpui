@@ -776,6 +776,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_panel_placement_opens_the_task_panel_with_no_tasks(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx, session) = drawn_agent(cx, &folder, Placement::Panel, 1280.);
+        session.update(&mut cx, |session, cx| session.apply_todo(Vec::new(), cx));
+        redraw_more(&mut cx);
+        let block = cx.debug_bounds(PANEL).expect("the block with no tasks");
+        let panel = cx.debug_bounds("todo-panel").expect("the task panel");
+        assert!(
+            block.left() >= panel.left()
+                && block.right() <= panel.right()
+                && block.top() >= panel.top()
+                && block.bottom() <= panel.bottom(),
+            "{block:?} inside {panel:?}"
+        );
+        assert!(cx.debug_bounds("todo-panel-tasks-card").is_none());
+        session.read_with(&cx, |session, _| assert!(session.has_ciel_slot()));
+
+        // Another placement: an agent with nothing to list has no panel.
+        cx.update(|_, cx| crate::features::ciel::set_for_test(Placement::Off, cx));
+        session.update(&mut cx, |_, cx| cx.notify());
+        redraw_more(&mut cx);
+        assert!(cx.debug_bounds("todo-panel").is_none());
+        assert!(cx.debug_bounds(PANEL).is_none());
+        workspace.read_with(&cx, |ws, _| assert!(ws.ciel_page().is_none()));
+    }
+
+    #[gpui::test]
     fn a_short_sidebar_keeps_its_list_and_drops_the_block(cx: &mut TestAppContext) {
         let space = Space::new("A".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, |ws, window, cx| {
