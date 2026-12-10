@@ -106,12 +106,12 @@ impl Workspace {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(self.measure_ciel_room(cx))
+                    .child(self.measure_ciel_room(gentle_core::ciel::Placement::Left, cx))
                     .child(list)
                     .vertical_scrollbar(&self.tab_list.scroll),
             )
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))
-            .children(self.ciel_block(cx))
+            .children(self.ciel_block(gentle_core::ciel::Placement::Left, cx))
             .into_any_element()
     }
 

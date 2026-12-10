@@ -39,12 +39,48 @@ impl Scene {
     }
 }
 
-/// Key of the app's `settings.json`: whether the sidebar shows the scene.
+/// Key of the app's `settings.json`: where the scene shows ([`Placement`]).
 pub const SETTINGS_KEY: &str = "cielScene";
 
-/// The saved choice: off unless it is `true`.
-pub fn shown_from_json(value: Option<&serde_json::Value>) -> bool {
-    value.and_then(serde_json::Value::as_bool).unwrap_or(false)
+/// Where the scene block shows: nowhere (the default), at the foot of the
+/// workspaces sidebar, or at the very bottom of the right sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Placement {
+    #[default]
+    Off,
+    Left,
+    Right,
+}
+
+impl Placement {
+    pub const ALL: [Placement; 3] = [Placement::Off, Placement::Left, Placement::Right];
+
+    /// The saved value: `"off"`, `"left"` or `"right"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Placement::Off => "off",
+            Placement::Left => "left",
+            Placement::Right => "right",
+        }
+    }
+
+    /// The saved choice. `true` is the switch this choice replaced, which
+    /// showed the scene in the workspaces sidebar; anything unknown, or
+    /// nothing, is off.
+    pub fn from_json(value: Option<&serde_json::Value>) -> Self {
+        match value {
+            Some(serde_json::Value::Bool(true)) => Placement::Left,
+            Some(serde_json::Value::String(name)) => Placement::ALL
+                .into_iter()
+                .find(|placement| placement.name() == name)
+                .unwrap_or_default(),
+            _ => Placement::Off,
+        }
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::Value::String(self.name().to_string())
+    }
 }
 
 /// The sidebar block's largest side (at 100 % interface size): the mini
@@ -54,14 +90,16 @@ pub const BLOCK_MAX: f32 = 200.;
 pub const BLOCK_MIN: f32 = 96.;
 /// The room the block takes below its side (its bottom padding).
 pub const BLOCK_PAD: f32 = 8.;
-/// The least the workspace list above keeps (about five rows): the list has
-/// priority, so the block yields first.
+/// The least the content above keeps (the workspace list, or the right
+/// sidebar's panel; about five rows): it has priority, so the block yields
+/// first.
 pub const LIST_MIN: f32 = 180.;
 
 /// The side of the sidebar's scene block, at 100 % interface size, or
 /// `None` when it doesn't fit. `width` is the room across, inside the
-/// block's padding; `list_room` the height the workspace list would have
-/// without the block. Measured against the room without the block, the
+/// block's padding; `list_room` the height the content above (the
+/// workspace list, or the right sidebar's panel) would have without the
+/// block. Measured against the room without the block, the
 /// answer doesn't flip once the block takes its share.
 pub fn block_side(width: f32, list_room: f32) -> Option<f32> {
     let side = width.min(BLOCK_MAX);
@@ -593,13 +631,46 @@ mod tests {
     }
 
     #[test]
-    fn the_scene_setting_is_off_unless_saved_true() {
-        assert!(!shown_from_json(None));
-        assert!(!shown_from_json(Some(&json!(false))));
-        assert!(!shown_from_json(Some(&json!("yes"))));
-        assert!(!shown_from_json(Some(&json!(1))));
-        assert!(shown_from_json(Some(&json!(true))));
+    fn the_placement_is_saved_by_name_and_read_back() {
+        for placement in Placement::ALL {
+            assert_eq!(Placement::from_json(Some(&placement.to_json())), placement);
+        }
+        assert_eq!(Placement::Off.to_json(), json!("off"));
+        assert_eq!(Placement::Left.to_json(), json!("left"));
+        assert_eq!(Placement::Right.to_json(), json!("right"));
+        assert_eq!(
+            Placement::from_json(Some(&json!("right"))),
+            Placement::Right
+        );
         assert_eq!(SETTINGS_KEY, "cielScene");
+    }
+
+    /// The switch this choice replaced saved `true` for the workspaces
+    /// sidebar and `false` for off.
+    #[test]
+    fn the_old_switch_reads_as_the_workspaces_sidebar_or_off() {
+        assert_eq!(Placement::from_json(Some(&json!(true))), Placement::Left);
+        assert_eq!(Placement::from_json(Some(&json!(false))), Placement::Off);
+    }
+
+    #[test]
+    fn the_placement_is_off_when_missing_or_unknown() {
+        assert_eq!(Placement::default(), Placement::Off);
+        assert_eq!(Placement::from_json(None), Placement::Off);
+        for value in [
+            json!("yes"),
+            json!("Left"),
+            json!(""),
+            json!(1),
+            json!(null),
+            json!({"placement": "left"}),
+        ] {
+            assert_eq!(
+                Placement::from_json(Some(&value)),
+                Placement::Off,
+                "{value}"
+            );
+        }
     }
 
     #[test]

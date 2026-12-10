@@ -188,10 +188,9 @@ impl Workspace {
     /// One of the sidebar footer's two new-tab tiles: a `surface` button the
     /// height of a field with its icon and label, lifting to `fg` on hover;
     /// the tooltip names the tab and its shortcut.
-    /// `measured` learns where its tooltip draws (the sidebar's Ciel scene
+    /// Its tooltip is measured where it draws (the sidebar's Ciel scene
     /// steps aside from it).
     pub(super) fn new_tab_tile(
-        measured: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
         id: &'static str,
         icon: IconName,
         label: SharedString,
@@ -214,7 +213,7 @@ impl Workspace {
             .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
             .tooltip(move |window, cx| {
                 let tip = Tooltip::new(tooltip.clone()).build(window, cx);
-                Self::measured_tooltip(tip, measured.clone(), cx)
+                crate::features::ciel::measured_tooltip(tip, cx)
             })
             .on_click(on_click)
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

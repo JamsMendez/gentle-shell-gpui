@@ -515,13 +515,11 @@ impl Workspace {
         (agent, terminal): (&'static str, &'static str),
         cx: &mut Context<Self>,
     ) -> Div {
-        let tooltip = self.ciel_tooltip();
         h_flex()
             .flex_none()
             .p_2()
             .gap_1p5()
             .child(Self::new_tab_tile(
-                tooltip.clone(),
                 agent,
                 IconName::Bot,
                 language::text(cx, "workspace.pane_kind.agent").into(),
@@ -534,7 +532,6 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| this.on_new_tab(&NewTab, window, cx)),
             ))
             .child(Self::new_tab_tile(
-                tooltip,
                 terminal,
                 IconName::SquareTerminal,
                 language::text(cx, "workspace.pane_kind.terminal").into(),

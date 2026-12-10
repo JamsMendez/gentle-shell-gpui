@@ -2,40 +2,45 @@
 //! `Wallpaper/Web`) embedded in the executable and served from memory on an
 //! origin of their own (see `browser::Isolation::Ciel`), so they need no
 //! network and no CielWin. Which file a request names, the page rewrite and
-//! the scene addresses live in [`gentle_core::ciel`]. Whether the sidebar
-//! shows the active agent's scene is a setting (`cielScene`, off by
-//! default) kept here; the block itself is the workspace's
-//! (`workspace::sidebars::ciel`).
+//! the scene addresses live in [`gentle_core::ciel`]. Where the active
+//! agent's scene shows (nowhere, the workspaces sidebar or the right
+//! sidebar) is a setting (`cielScene`, off by default) kept here; the block
+//! itself is the workspace's (`workspace::sidebars::ciel`).
 
 use std::path::Path;
 
-use gentle_core::ciel::{self, Response, Scene};
-use gpui_kit::{App, Global};
+use std::collections::HashMap;
+
+use gentle_core::ciel::{self, Placement, Response, Scene};
+use gpui_kit::{
+    AnyView, App, AppContext as _, Bounds, Context, Global, IntoElement, ParentElement as _,
+    Pixels, Render, Styled as _, Window, WindowId, canvas, div,
+};
 
 use crate::shared::themes;
 
-struct CielSceneChoice(bool);
+struct CielSceneChoice(Placement);
 
 impl Global for CielSceneChoice {}
 
 /// Read the saved choice.
 pub fn init(cx: &mut App) {
-    let shown = themes::store_path().is_some_and(|path| read(&path));
-    cx.set_global(CielSceneChoice(shown));
+    let placement = themes::store_path().map_or(Placement::Off, |path| read(&path));
+    cx.set_global(CielSceneChoice(placement));
 }
 
-/// The sidebar shows the scene (Configuration › Appearance › Workspace).
-pub fn shown(cx: &App) -> bool {
+/// Where the scene shows (Configuration › Appearance › Workspace).
+pub fn placement(cx: &App) -> Placement {
     cx.try_global::<CielSceneChoice>()
-        .is_some_and(|choice| choice.0)
+        .map_or(Placement::Off, |choice| choice.0)
 }
 
-/// Show or hide the scene and save the choice; every window redraws.
-pub fn set_shown(shown: bool, cx: &mut App) {
-    cx.set_global(CielSceneChoice(shown));
+/// Move or hide the scene and save the choice; every window redraws.
+pub fn set_placement(placement: Placement, cx: &mut App) {
+    cx.set_global(CielSceneChoice(placement));
     cx.refresh_windows();
     if let Some(path) = themes::store_path()
-        && let Err(err) = write(&path, shown)
+        && let Err(err) = write(&path, placement)
     {
         eprintln!("gentle-shell-gpui: could not save the Ciel scene setting: {err}");
     }
@@ -43,18 +48,72 @@ pub fn set_shown(shown: bool, cx: &mut App) {
 
 /// The choice a test runs with, without writing the user's settings.
 #[cfg(test)]
-pub fn set_for_test(shown: bool, cx: &mut App) {
-    cx.set_global(CielSceneChoice(shown));
+pub fn set_for_test(placement: Placement, cx: &mut App) {
+    cx.set_global(CielSceneChoice(placement));
 }
 
 /// The choice saved in the settings file at `path` (off when missing).
-fn read(path: &Path) -> bool {
-    ciel::shown_from_json(themes::read_key(path, ciel::SETTINGS_KEY).as_ref())
+fn read(path: &Path) -> Placement {
+    Placement::from_json(themes::read_key(path, ciel::SETTINGS_KEY).as_ref())
 }
 
 /// Save the choice in the settings file at `path`, keeping its other keys.
-fn write(path: &Path, shown: bool) -> std::io::Result<()> {
-    themes::write_key(path, ciel::SETTINGS_KEY, serde_json::Value::Bool(shown))
+fn write(path: &Path, placement: Placement) -> std::io::Result<()> {
+    themes::write_key(path, ciel::SETTINGS_KEY, placement.to_json())
+}
+
+/// Where the tooltips drawn this frame are, per window: a tooltip that may
+/// reach a Ciel block (the sidebar's tiles, the right sidebar's footer)
+/// reports itself here, and the block steps aside from it.
+#[derive(Default)]
+struct Tooltips(HashMap<WindowId, Bounds<Pixels>>);
+
+impl Global for Tooltips {}
+
+/// Wrap a tooltip so a Ciel block learns where it draws.
+pub fn measured_tooltip(tip: AnyView, cx: &mut App) -> AnyView {
+    cx.new(|_| MeasuredTooltip { tip }).into()
+}
+
+/// The measured tooltip of `window` this frame, if one draws.
+pub fn tooltip_bounds(window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
+    cx.try_global::<Tooltips>()
+        .and_then(|tips| tips.0.get(&window.window_handle().window_id()))
+        .copied()
+}
+
+/// Forget `window`'s tooltip before this frame's are laid out (they are
+/// laid out after the window's root).
+pub fn clear_tooltip(window: &Window, cx: &mut App) {
+    if let Some(tips) = cx.try_global::<Tooltips>()
+        && tips.0.contains_key(&window.window_handle().window_id())
+    {
+        cx.global_mut::<Tooltips>()
+            .0
+            .remove(&window.window_handle().window_id());
+    }
+}
+
+/// GPUI's tooltip, as placed, measured where it draws.
+struct MeasuredTooltip {
+    tip: AnyView,
+}
+
+impl Render for MeasuredTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().relative().child(self.tip.clone()).child(
+            canvas(
+                |bounds, window, cx| {
+                    cx.default_global::<Tooltips>()
+                        .0
+                        .insert(window.window_handle().window_id(), bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
 }
 
 /// The scheme the scenes are served on, apart from the generative UI
@@ -243,19 +302,33 @@ mod tests {
     fn the_scene_setting_is_saved_and_read_back() {
         let dir = scratch("setting");
         let path = dir.join("settings.json");
-        assert!(!read(&path), "off without a settings file");
+        assert_eq!(read(&path), Placement::Off, "off without a settings file");
         std::fs::write(&path, r#"{"theme":"Nord"}"#).unwrap();
-        assert!(!read(&path), "off without the key");
+        assert_eq!(read(&path), Placement::Off, "off without the key");
 
-        write(&path, true).unwrap();
-        assert!(read(&path));
+        write(&path, Placement::Right).unwrap();
+        assert_eq!(read(&path), Placement::Right);
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["cielScene"], serde_json::json!(true));
+        assert_eq!(saved["cielScene"], serde_json::json!("right"));
         assert_eq!(saved["theme"], serde_json::json!("Nord"), "other keys stay");
 
-        write(&path, false).unwrap();
-        assert!(!read(&path));
+        write(&path, Placement::Left).unwrap();
+        assert_eq!(read(&path), Placement::Left);
+        write(&path, Placement::Off).unwrap();
+        assert_eq!(read(&path), Placement::Off);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file saved by the switch this choice replaced keeps its meaning.
+    #[test]
+    fn the_old_switch_reads_as_the_workspaces_sidebar() {
+        let dir = scratch("old-switch");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"cielScene":true}"#).unwrap();
+        assert_eq!(read(&path), Placement::Left);
+        std::fs::write(&path, r#"{"cielScene":false}"#).unwrap();
+        assert_eq!(read(&path), Placement::Off);
         let _ = std::fs::remove_dir_all(dir);
     }
 
