@@ -481,7 +481,7 @@ pub fn glyph_ring_delimiter_radii(annuli: &[Annulus; 4]) -> [f64; 5] {
     ]
 }
 
-/// How the painter bakes [`ImageId::GlyphRingDelimiterGlow`], in bake pixels around
+/// How [`raster::bake`](super::raster::bake) bakes [`ImageId::GlyphRingDelimiterGlow`], in bake pixels around
 /// the image centre. The image holds only the canvas shadow (Gaussian,
 /// sigma = `blur / 2`) of the five concentric circles of `radii`, each
 /// stroked opaque with `line_width`, tinted `color` at full alpha, then

@@ -1,11 +1,13 @@
 //! The Raphael Companion scene, mini variant, as pure data: the JS canvas
 //! scene (CielScenes `raphael/js/`, the path taken when `isMiniVariant`)
 //! ported to a renderer-agnostic display list ([`frame::Frame`]) the app
-//! paints with GPUI. No GPUI, no rasterization: seeded data, geometry, the
-//! clock and the edge fade.
+//! paints with GPUI. No GPUI: seeded data, geometry, the clock, the edge
+//! fade, and CPU rasters of the images the display list stamps
+//! ([`raster`]).
 //!
 //! Paint order of one frame ([`Scene::frame`]), from the feature design:
-//! 1. gold nebula and 2. base disc (CPU rasters, not here yet),
+//! 1. gold nebula ([`nebula`]),
+//! 2. base disc ([`scene_base`]),
 //! 3. stars ([`stars`]),
 //! 4. glyph-ring delimiters and the gold and blue glyph rings
 //!    ([`glyph_rings`], glyphs from [`script_glyphs`]),
@@ -22,7 +24,10 @@ pub mod frame;
 pub mod glyph_rings;
 pub mod hexadecagon;
 pub mod math;
+pub mod nebula;
+pub mod raster;
 pub mod rays;
+pub mod scene_base;
 pub mod script_glyphs;
 pub mod stars;
 
@@ -115,10 +120,10 @@ impl Scene {
         let clock = Clock::at(ms);
         let mut builder = FrameBuilder::new(width, height);
 
-        // Design steps 1-2 go here, before the stars: the gold mini nebula
-        // image and the base disc (`drawMiniSceneBase`, `rgba(1,4,10,0.9)`
-        // to the outer ring's rim, soft to `rim * 1.06`). Both are drawn
-        // outside the JS zoom transform, in final pixels.
+        // Both in final pixels, outside the zoom. The JS draws the base disc
+        // last with `destination-over`, which puts it under the scene.
+        nebula::draw_mini_nebula(&mut builder, ms);
+        scene_base::draw_mini_scene_base(&mut builder);
 
         stars::draw_stars(&mut builder, &self.stars, &clock);
 
@@ -169,6 +174,14 @@ mod tests {
                 ..
             } => "hot",
             Op::Polygons { .. } => "glyphs",
+            Op::Stamp {
+                image: ImageId::MiniNebula { .. },
+                ..
+            } => "nebula",
+            Op::Stamp {
+                image: ImageId::MiniSceneBase,
+                ..
+            } => "base",
         }
     }
 
@@ -180,6 +193,8 @@ mod tests {
         assert_eq!(
             order,
             [
+                "nebula",
+                "base",
                 "stars",
                 "delimiters",
                 "glyphs",

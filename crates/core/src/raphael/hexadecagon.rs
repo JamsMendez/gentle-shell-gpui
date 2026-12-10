@@ -84,7 +84,7 @@ fn pulse_blur(pulse: f64) -> f64 {
     HEXADECAGON_PULSE_BLUR_BASE + pulse * HEXADECAGON_PULSE_BLUR_RANGE
 }
 
-/// How T3 bakes [`ImageId::HexadecagonGlow`], in bake pixels around the image
+/// How [`raster::bake`](super::raster::bake) bakes [`ImageId::HexadecagonGlow`], in bake pixels around the image
 /// centre. The image holds only the canvas shadow (Gaussian, sigma =
 /// `blur / 2`) of a closed regular 16-gon of `vertex_radius` (first vertex
 /// straight up) stroked opaque with `line_width`, round joins, tinted

@@ -3,8 +3,8 @@
 //! layers, 8 slowly rotating glare streaks and the hot disc, all brightened
 //! by the hexadecagon pulse (`centralCoreFlareEnvelope`).
 //!
-//! The radial gradients become [`ImageId::Radial`] stamps (T3 bakes them
-//! from [`RadialImage::alpha_at`]); each glare streak's linear gradient
+//! The radial gradients become [`ImageId::Radial`] stamps (baked by
+//! [`raster::bake`](super::raster::bake) from [`RadialImage::alpha_at`]); each glare streak's linear gradient
 //! becomes [`CENTRAL_CORE_GLARE_PIECES`] butt pieces of stepped alpha; a
 //! glowing line's `shadowBlur` becomes [`GLOW_FALLBACK_LAYERS`].
 
@@ -76,7 +76,7 @@ pub const CENTRAL_CORE_GLARE_PIECES: usize = 10;
 /// Native only: the `shadowBlur` fallback of a glowing line, wider and
 /// fainter strokes under it, as `(extra width per blur pixel, alpha
 /// factor)`. A layer's alpha is the line alpha times the glow colour alpha
-/// times the factor. Tuned in T5.
+/// times the factor. A first guess, to tune against the JS mini.
 pub const GLOW_FALLBACK_LAYERS: [(f64, f64); 2] = [(1.0, 0.12), (0.4, 0.22)];
 
 /// The four radial gradients the core paints (stop list plus colour).
@@ -133,7 +133,7 @@ impl RadialImage {
     }
 }
 
-/// How T3 bakes [`ImageId::HotDiscGlow`], in bake pixels: the canvas shadow
+/// How [`raster::bake`](super::raster::bake) bakes [`ImageId::HotDiscGlow`], in bake pixels: the canvas shadow
 /// (Gaussian, sigma = `blur / 2`) of a disc of `disc_radius` filled with
 /// `CENTRAL_CORE_HOT_STOPS` alpha, tinted `color`, without the disc itself;
 /// `2 * half_size` pixels square. The stamp carries

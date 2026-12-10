@@ -72,8 +72,8 @@ pub const WALLPAPER_DISC_GLOW_STEP: f64 = 1.03;
 pub const WALLPAPER_DISC_GLOW_RADIUS: f64 = 64.0;
 
 /// A baked image a [`Op::Stamp`] draws. Every id is size independent: the
-/// stamp's `half_size` scales it. T3 bakes them (see each variant's spec
-/// function); nothing here rasterizes.
+/// stamp's `half_size` scales it. [`raster::bake`](super::raster::bake)
+/// rasterizes each one as its variant's spec function documents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageId {
     /// A radial-gradient disc of unit radius; pixels follow
@@ -91,6 +91,14 @@ pub enum ImageId {
     /// circles), with the edge fade folded in; geometry from
     /// [`glyph_ring_delimiter_glow_bake`](super::glyph_rings::glyph_ring_delimiter_glow_bake).
     GlyphRingDelimiterGlow { blur_step: i16, width_step: i16 },
+    /// The mini's base disc of unit radius (its soft edge's outer radius),
+    /// with the edge fade folded in; pixels from
+    /// [`mini_scene_base_alpha`](super::scene_base::mini_scene_base_alpha).
+    MiniSceneBase,
+    /// Frame `step` of the gold mini nebula, `side_px` pixels square:
+    /// [`nebula::render`](super::nebula::render) at
+    /// [`step_ms`](super::nebula::step_ms)`(step)`.
+    MiniNebula { step: u16, side_px: u16 },
 }
 
 /// One draw call of the display list.
@@ -335,6 +343,21 @@ impl FrameBuilder {
         });
     }
 
+    /// A baked image at `centre` in final pixels, outside the zoom and the
+    /// edge fade (the JS draws it outside the zoom transform; the image
+    /// folds in whatever fade applies to it).
+    pub fn stamp_screen(&mut self, image: ImageId, centre: ScenePoint, half_size: f64, alpha: f64) {
+        if alpha <= 0.0 || half_size <= 0.0 {
+            return;
+        }
+        self.ops.push(Op::Stamp {
+            image,
+            centre: point(centre),
+            half_size: half_size as f32,
+            alpha: alpha as f32,
+        });
+    }
+
     pub fn finish(self) -> Frame {
         Frame {
             width: self.width as f32,
@@ -466,5 +489,22 @@ mod tests {
             }]
         );
         assert_eq!((frame.width, frame.height), (320.0, 200.0));
+    }
+
+    #[test]
+    fn screen_stamps_skip_the_zoom_and_the_fade() {
+        let mut builder = FrameBuilder::new(240.0, 240.0);
+        builder.stamp_screen(ImageId::MiniSceneBase, (230.0, 10.0), 50.0, 0.5);
+        builder.stamp_screen(ImageId::MiniSceneBase, (120.0, 120.0), 0.0, 0.5);
+        builder.stamp_screen(ImageId::MiniSceneBase, (120.0, 120.0), 10.0, 0.0);
+        assert_eq!(
+            builder.finish().ops,
+            [Op::Stamp {
+                image: ImageId::MiniSceneBase,
+                centre: Point { x: 230.0, y: 10.0 },
+                half_size: 50.0,
+                alpha: 0.5,
+            }]
+        );
     }
 }

@@ -1,0 +1,542 @@
+//! CPU rasters of the images the mini stamps ([`ImageId`]): what GPUI
+//! cannot draw as geometry. Radial gradients (`createRadialGradient`) and
+//! the base disc are sampled from their alpha profiles; canvas
+//! `shadowBlur` glows are the shape's anti-aliased coverage blurred with a
+//! Gaussian of sigma `blur / 2` (three box passes per axis) and tinted; the
+//! nebula comes from [`nebula::render`]. Each image is baked once and
+//! cached by the app.
+//!
+//! Sizes: radial images are [`RADIAL_BAKE_SIDE`] square and glows at most
+//! [`GLOW_BAKE_MAX_SIDE`] (their bake-pixel size when smaller). The mini's
+//! stamps are 12 to 400 logical pixels wide, and none of these images
+//! holds detail finer than a few of its pixels, so scaling them up stays
+//! smooth while each bake keeps to 65,536 pixels (under 3 ms in release).
+
+use std::f64::consts::PI;
+
+use super::central_core::{CENTRAL_CORE_HOT_STOPS, gradient_alpha, hot_disc_glow_bake};
+use super::edge_fade::edge_fade_profile;
+use super::frame::{ImageId, Rgb};
+use super::glyph_rings::glyph_ring_delimiter_glow_bake;
+use super::hexadecagon::{hexadecagon_glow_bake, hexadecagon_vertices};
+use super::nebula;
+use super::scene_base::{MINI_SCENE_BASE_RGB, mini_scene_base_alpha};
+
+/// An 8-bit RGBA image, row-major from the top-left pixel, with straight
+/// (not premultiplied) alpha: `rgba[4 * (y * width + x) ..][..4]` is
+/// `[r, g, b, a]`. The app converts it to whatever its renderer needs.
+/// Transparent pixels keep the image's colour, so filtering never darkens
+/// an edge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Bitmap {
+    /// A `side x side` image of `color`, alpha from `alpha` per pixel
+    /// (clamped to `0..=1`).
+    fn square(side: u32, color: Rgb, alpha: impl Fn(u32, u32) -> f64) -> Self {
+        let mut rgba = Vec::with_capacity(4 * side as usize * side as usize);
+        for y in 0..side {
+            for x in 0..side {
+                let a = (alpha(x, y).clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgba.extend_from_slice(&[color.r, color.g, color.b, a]);
+            }
+        }
+        Self {
+            width: side,
+            height: side,
+            rgba,
+        }
+    }
+
+    /// `[r, g, b, a]` at `(x, y)`.
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let at = 4 * (y as usize * self.width as usize + x as usize);
+        [
+            self.rgba[at],
+            self.rgba[at + 1],
+            self.rgba[at + 2],
+            self.rgba[at + 3],
+        ]
+    }
+}
+
+/// Side of every radial bake (the radial gradients and the base disc).
+pub const RADIAL_BAKE_SIDE: u32 = 256;
+/// Largest side of a glow bake; a larger bake is drawn at a reduced scale
+/// (a blur is smooth, so it loses nothing visible).
+pub const GLOW_BAKE_MAX_SIDE: u32 = 256;
+/// Box passes per axis approximating the Gaussian.
+const BOX_BLUR_PASSES: usize = 3;
+
+/// Bakes `image` as its variant documents. The nebula is rendered at the
+/// id's `side_px`; every other image at the sizes above.
+pub fn bake(image: &ImageId) -> Bitmap {
+    match *image {
+        ImageId::Radial(radial) => radial_bake(radial.gradient.color(), |t| radial.alpha_at(t)),
+        ImageId::MiniSceneBase => radial_bake(MINI_SCENE_BASE_RGB, mini_scene_base_alpha),
+        ImageId::HexadecagonGlow { level, blur_step } => {
+            let spec = hexadecagon_glow_bake(level, blur_step);
+            let vertices = hexadecagon_vertices(spec.vertex_radius, 0.0);
+            // The ring lies between its apothem and its vertex radius.
+            let apothem = spec.vertex_radius * (PI / vertices.len() as f64).cos();
+            shadow_bake(spec.half_size, spec.blur, spec.color, |grid, x, y| {
+                let reach = spec.line_width / 2.0 + 1.0 / grid.scale;
+                let from_centre = length(x, y);
+                if from_centre < apothem - reach || from_centre > spec.vertex_radius + reach {
+                    return 0.0;
+                }
+                let distance = (0..vertices.len())
+                    .map(|i| {
+                        let next = vertices[(i + 1) % vertices.len()];
+                        distance_sq_to_segment((x, y), vertices[i], next)
+                    })
+                    .fold(f64::INFINITY, f64::min)
+                    .sqrt();
+                grid.stroke_coverage(distance, spec.line_width)
+            })
+        }
+        ImageId::HotDiscGlow { blur_step } => {
+            let spec = hot_disc_glow_bake(blur_step);
+            shadow_bake(spec.half_size, spec.blur, spec.color, |_, x, y| {
+                gradient_alpha(&CENTRAL_CORE_HOT_STOPS, length(x, y) / spec.disc_radius)
+            })
+        }
+        ImageId::GlyphRingDelimiterGlow {
+            blur_step,
+            width_step,
+        } => {
+            let spec = glyph_ring_delimiter_glow_bake(blur_step, width_step);
+            let mut bitmap = shadow_bake(spec.half_size, spec.blur, spec.color, |grid, x, y| {
+                let from_centre = length(x, y);
+                spec.radii
+                    .iter()
+                    .map(|radius| {
+                        grid.stroke_coverage((from_centre - radius).abs(), spec.line_width)
+                    })
+                    .fold(0.0, f64::max)
+            });
+            let grid = Grid::new(bitmap.width, spec.half_size);
+            for y in 0..bitmap.height {
+                for x in 0..bitmap.width {
+                    let (bx, by) = grid.centre_of(x, y);
+                    let fade = edge_fade_profile(length(bx, by) / spec.fade_outer);
+                    let at = 4 * (y * bitmap.width + x) as usize + 3;
+                    bitmap.rgba[at] = (f64::from(bitmap.rgba[at]) * fade).round() as u8;
+                }
+            }
+            bitmap
+        }
+        ImageId::MiniNebula { step, side_px } => {
+            nebula::render(nebula::step_ms(step), u32::from(side_px))
+        }
+    }
+}
+
+/// A unit-radius disc [`RADIAL_BAKE_SIDE`] wide: `alpha_at(distance /
+/// radius)` at each pixel centre.
+fn radial_bake(color: Rgb, alpha_at: impl Fn(f64) -> f64) -> Bitmap {
+    let half = f64::from(RADIAL_BAKE_SIDE) / 2.0;
+    Bitmap::square(RADIAL_BAKE_SIDE, color, |x, y| {
+        let dx = f64::from(x) + 0.5 - half;
+        let dy = f64::from(y) + 0.5 - half;
+        alpha_at(length(dx, dy) / half)
+    })
+}
+
+/// Bitmap pixels laid over a bake's `2 * half_size` square, centred.
+#[derive(Clone, Copy, Debug)]
+struct Grid {
+    side: u32,
+    /// Bitmap pixels per bake pixel.
+    scale: f64,
+}
+
+impl Grid {
+    fn new(side: u32, half_size: f64) -> Self {
+        Self {
+            side,
+            scale: f64::from(side) / (2.0 * half_size),
+        }
+    }
+
+    /// The centre of bitmap pixel `(x, y)` in bake pixels from the centre.
+    fn centre_of(self, x: u32, y: u32) -> (f64, f64) {
+        let half = f64::from(self.side) / 2.0;
+        (
+            (f64::from(x) + 0.5 - half) / self.scale,
+            (f64::from(y) + 0.5 - half) / self.scale,
+        )
+    }
+
+    /// How much of a pixel `distance` bake pixels from a stroke's centre
+    /// line a stroke of `width` covers: the band's overlap with the
+    /// pixel's one-pixel span across the line, so a hairline keeps its ink.
+    fn stroke_coverage(self, distance: f64, width: f64) -> f64 {
+        let distance = distance * self.scale;
+        let half_width = width * self.scale / 2.0;
+        ((distance + half_width).min(0.5) - (distance - half_width).max(-0.5)).clamp(0.0, 1.0)
+    }
+}
+
+/// A canvas shadow: `coverage(grid, x, y)` (in bake pixels from the centre)
+/// sampled at every pixel centre, blurred with sigma `blur / 2`, tinted
+/// `color`; [`GLOW_BAKE_MAX_SIDE`] at most.
+fn shadow_bake(
+    half_size: f64,
+    blur: f64,
+    color: Rgb,
+    coverage: impl Fn(Grid, f64, f64) -> f64,
+) -> Bitmap {
+    if !(half_size.is_finite() && half_size > 0.0) {
+        return Bitmap::square(1, color, |_, _| 0.0);
+    }
+    let side = (2.0 * half_size)
+        .ceil()
+        .clamp(1.0, f64::from(GLOW_BAKE_MAX_SIDE)) as u32;
+    let grid = Grid::new(side, half_size);
+    let n = side as usize;
+    let mut alpha = vec![0.0_f32; n * n];
+    for y in 0..side {
+        for x in 0..side {
+            let (bx, by) = grid.centre_of(x, y);
+            alpha[y as usize * n + x as usize] = coverage(grid, bx, by) as f32;
+        }
+    }
+    gaussian_blur(&mut alpha, n, blur / 2.0 * grid.scale);
+    Bitmap::square(side, color, |x, y| {
+        f64::from(alpha[y as usize * n + x as usize])
+    })
+}
+
+/// Blurs the `side x side` `values` (zero outside) with a Gaussian of
+/// `sigma` pixels, as [`BOX_BLUR_PASSES`] box blurs along each axis.
+fn gaussian_blur(values: &mut [f32], side: usize, sigma: f64) {
+    let radii = box_radii(sigma);
+    if radii.iter().all(|r| *r == 0) {
+        return;
+    }
+    let mut scratch = vec![0.0_f32; values.len()];
+    for _axis in 0..2 {
+        for &radius in &radii {
+            box_blur_rows(values, &mut scratch, side, radius);
+        }
+        transpose(values, &mut scratch, side);
+    }
+}
+
+/// The box radii whose passes add up to a Gaussian of `sigma`
+/// (the widths `w` with `sum (w^2 - 1) / 12 = sigma^2`).
+fn box_radii(sigma: f64) -> [usize; BOX_BLUR_PASSES] {
+    if !(sigma.is_finite() && sigma > 0.0) {
+        return [0; BOX_BLUR_PASSES];
+    }
+    let n = BOX_BLUR_PASSES as f64;
+    let variance = 12.0 * sigma * sigma;
+    let ideal = (variance / n + 1.0).sqrt();
+    let mut lower = ideal.floor().max(1.0);
+    if lower % 2.0 == 0.0 {
+        lower -= 1.0;
+    }
+    let lower_count =
+        ((variance - n * lower * lower - 4.0 * n * lower - 3.0 * n) / (-4.0 * lower - 4.0)).round();
+    std::array::from_fn(|i| {
+        let width = if (i as f64) < lower_count {
+            lower
+        } else {
+            lower + 2.0
+        };
+        ((width - 1.0) / 2.0) as usize
+    })
+}
+
+/// One box blur of `radius` along every row, zero outside.
+fn box_blur_rows(values: &mut [f32], scratch: &mut [f32], side: usize, radius: usize) {
+    if radius == 0 {
+        return;
+    }
+    let norm = 1.0 / (2 * radius + 1) as f64;
+    let mut prefix = vec![0.0_f64; side + 1];
+    for (row, out) in values
+        .chunks_exact(side)
+        .zip(scratch.chunks_exact_mut(side))
+    {
+        for (i, v) in row.iter().enumerate() {
+            prefix[i + 1] = prefix[i] + f64::from(*v);
+        }
+        for (x, o) in out.iter_mut().enumerate() {
+            let hi = (x + radius + 1).min(side);
+            let lo = x.saturating_sub(radius);
+            *o = ((prefix[hi] - prefix[lo]) * norm) as f32;
+        }
+    }
+    values.copy_from_slice(scratch);
+}
+
+/// Swaps rows and columns of the square `values`.
+fn transpose(values: &mut [f32], scratch: &mut [f32], side: usize) {
+    for y in 0..side {
+        for x in 0..side {
+            scratch[x * side + y] = values[y * side + x];
+        }
+    }
+    values.copy_from_slice(scratch);
+}
+
+/// `|(x, y)|` (a plain square root: `hypot`'s overflow care is not needed
+/// here and costs several times more per pixel).
+fn length(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+
+/// The squared distance from `p` to the segment `a -> b`.
+fn distance_sq_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length_sq = dx * dx + dy * dy;
+    let t = if length_sq > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (ex, ey) = (p.0 - a.0 - t * dx, p.1 - a.1 - t * dy);
+    ex * ex + ey * ey
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raphael::central_core::{
+        CENTRAL_CORE_DISC_GLOW_COLOR, RadialGradient, RadialImage, hot_disc_glow_bake,
+    };
+    use crate::raphael::glyph_rings::{
+        GLYPH_RING_DELIMITER_GLOW_COLOR, glyph_ring_delimiter_glow_bake,
+    };
+    use crate::raphael::hexadecagon::{HEXADECAGON_RING_GLOW_COLOR, hexadecagon_glow_bake};
+    use crate::raphael::scene_base::MINI_SCENE_BASE_RGB;
+
+    fn alpha(bitmap: &Bitmap, x: u32, y: u32) -> u8 {
+        bitmap.pixel(x, y)[3]
+    }
+
+    fn assert_square(bitmap: &Bitmap, side: u32) {
+        assert_eq!((bitmap.width, bitmap.height), (side, side));
+        assert_eq!(bitmap.rgba.len(), (4 * side * side) as usize);
+    }
+
+    fn assert_tinted(bitmap: &Bitmap, color: Rgb) {
+        for pixel in bitmap.rgba.as_chunks::<4>().0 {
+            assert_eq!(&pixel[..3], &[color.r, color.g, color.b]);
+        }
+    }
+
+    /// The alpha at `t` of the radius along the row through the centre.
+    fn alpha_at_t(bitmap: &Bitmap, t: f64) -> u8 {
+        let half = f64::from(bitmap.width) / 2.0;
+        let x = (half + t * half).floor().min(f64::from(bitmap.width - 1)) as u32;
+        alpha(bitmap, x, bitmap.height / 2)
+    }
+
+    fn near(actual: u8, expected: f64) {
+        let expected = expected * 255.0;
+        assert!(
+            (f64::from(actual) - expected).abs() <= 3.0,
+            "{actual} != {expected}"
+        );
+    }
+
+    #[test]
+    fn a_radial_bake_follows_the_gradient_stops() {
+        let image = ImageId::Radial(RadialImage {
+            gradient: RadialGradient::HotHalo,
+            edge_fade_step: None,
+        });
+        let bitmap = bake(&image);
+        assert_square(&bitmap, RADIAL_BAKE_SIDE);
+        assert_tinted(&bitmap, RadialGradient::HotHalo.color());
+        // `CENTRAL_CORE_HOT_STOPS`: 1 at the centre, 0.92 at 0.35, 0.45 at
+        // 0.70, 0 at the rim and beyond.
+        near(alpha_at_t(&bitmap, 0.0), 1.0);
+        near(alpha_at_t(&bitmap, 0.35), 0.92);
+        near(alpha_at_t(&bitmap, 0.70), 0.45);
+        near(alpha_at_t(&bitmap, 0.99), 0.015);
+        assert_eq!(alpha(&bitmap, 0, 0), 0);
+        assert_eq!(alpha(&bitmap, 30, 30), 0);
+        // The same ring of pixels has the same alpha all round.
+        let side = RADIAL_BAKE_SIDE;
+        let x = side / 2 + 60;
+        assert_eq!(alpha(&bitmap, x, side / 2), alpha(&bitmap, side / 2, x));
+        assert_eq!(
+            alpha(&bitmap, x, side / 2),
+            alpha(&bitmap, side - 1 - x, side / 2)
+        );
+    }
+
+    #[test]
+    fn a_radial_bake_folds_its_edge_fade() {
+        let plain = bake(&ImageId::Radial(RadialImage {
+            gradient: RadialGradient::BloomOuter,
+            edge_fade_step: None,
+        }));
+        // The fade ends at 1.03^-18 = 0.587 of the radius here.
+        let faded = bake(&ImageId::Radial(RadialImage {
+            gradient: RadialGradient::BloomOuter,
+            edge_fade_step: Some(-18),
+        }));
+        assert_tinted(&faded, RadialGradient::BloomOuter.color());
+        near(alpha_at_t(&plain, 0.3), 0.11);
+        near(alpha_at_t(&faded, 0.0), 0.24);
+        assert!(alpha_at_t(&plain, 0.6) > 0);
+        assert_eq!(alpha_at_t(&faded, 0.6), 0);
+    }
+
+    /// Checks a shadow bake: `color` everywhere, mirror symmetric, no hard
+    /// edge at the border, and fading monotonically from `from_x` (on the
+    /// outermost shape, on the centre row) out to the right border.
+    fn check_shadow(bitmap: &Bitmap, color: Rgb, from_x: u32) {
+        assert_tinted(bitmap, color);
+        let (w, h) = (bitmap.width, bitmap.height);
+        assert_eq!(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let a = i32::from(alpha(bitmap, x, y));
+                assert!((a - i32::from(alpha(bitmap, w - 1 - x, y))).abs() <= 1);
+                assert!((a - i32::from(alpha(bitmap, x, h - 1 - y))).abs() <= 1);
+                assert!((a - i32::from(alpha(bitmap, y, x))).abs() <= 1);
+            }
+        }
+        let border = (0..w)
+            .flat_map(|i| [(i, 0), (i, h - 1), (0, i), (w - 1, i)])
+            .map(|(x, y)| alpha(bitmap, x, y))
+            .max()
+            .unwrap();
+        assert!(border <= 2, "border alpha {border}");
+        let row = h / 2;
+        let from = alpha(bitmap, from_x, row);
+        assert!(from > 0);
+        for x in from_x..w - 1 {
+            assert!(alpha(bitmap, x + 1, row) <= alpha(bitmap, x, row), "x {x}");
+        }
+        assert!(alpha(bitmap, (from_x + w) / 2, row) < from / 2);
+    }
+
+    /// The strongest pixel of the bake is `(x, centre row)`, give or take
+    /// rounding.
+    fn check_peak(bitmap: &Bitmap, x: u32) {
+        let peak = alpha(bitmap, x, bitmap.height / 2);
+        let max = bitmap
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .max()
+            .unwrap();
+        assert!(peak > 0 && peak + 2 >= max, "peak {peak} max {max}");
+    }
+
+    /// The bitmap x of bake distance `distance` right of the centre.
+    fn bake_x(bitmap: &Bitmap, half_size: f64, distance: f64) -> u32 {
+        let scale = f64::from(bitmap.width) / (2.0 * half_size);
+        (f64::from(bitmap.width) / 2.0 + distance * scale).floor() as u32
+    }
+
+    #[test]
+    fn the_hexadecagon_glow_is_the_blurred_ring() {
+        // The glow of a 240 px mini between pulses.
+        let (level, blur_step) = (0, -15);
+        let spec = hexadecagon_glow_bake(level, blur_step);
+        let bitmap = bake(&ImageId::HexadecagonGlow { level, blur_step });
+        assert_square(&bitmap, GLOW_BAKE_MAX_SIDE);
+        // The ring passes the row through the centre at a vertex.
+        let peak_x = bake_x(&bitmap, spec.half_size, spec.vertex_radius);
+        check_shadow(&bitmap, HEXADECAGON_RING_GLOW_COLOR.0, peak_x);
+        check_peak(&bitmap, peak_x);
+        // A thin line blurred wide: well under full alpha.
+        assert!(alpha(&bitmap, peak_x, bitmap.height / 2) < 64);
+    }
+
+    #[test]
+    fn the_hot_disc_glow_is_the_blurred_disc() {
+        // The glow of a 240 px mini at the top of a pulse.
+        let blur_step = 49;
+        let bitmap = bake(&ImageId::HotDiscGlow { blur_step });
+        assert_square(&bitmap, GLOW_BAKE_MAX_SIDE);
+        check_shadow(&bitmap, CENTRAL_CORE_DISC_GLOW_COLOR, bitmap.width / 2);
+        check_peak(&bitmap, bitmap.width / 2);
+        // A small disc blurred wide: well under full alpha.
+        assert!(alpha(&bitmap, bitmap.width / 2, bitmap.height / 2) < 64);
+        let narrow = bake(&ImageId::HotDiscGlow { blur_step: -30 });
+        assert!(
+            alpha(&narrow, narrow.width / 2, narrow.height / 2)
+                > alpha(&bitmap, bitmap.width / 2, bitmap.height / 2)
+        );
+        // Small enough not to need the size cap.
+        let spec = hot_disc_glow_bake(-30);
+        assert_eq!(narrow.width, (2.0 * spec.half_size).ceil() as u32);
+    }
+
+    #[test]
+    fn the_delimiter_glow_is_the_blurred_circles_under_the_edge_fade() {
+        // The glow of a 240 px mini.
+        let (blur_step, width_step) = (-48, -92);
+        let spec = glyph_ring_delimiter_glow_bake(blur_step, width_step);
+        let bitmap = bake(&ImageId::GlyphRingDelimiterGlow {
+            blur_step,
+            width_step,
+        });
+        assert_square(&bitmap, GLOW_BAKE_MAX_SIDE);
+        let row = bitmap.height / 2;
+        // The isolated outer circle is a local maximum along the row; the
+        // inner ones blur into each other.
+        let outer = bake_x(&bitmap, spec.half_size, spec.radii[4]);
+        let around = (outer - 4..=outer + 4)
+            .map(|x| alpha(&bitmap, x, row))
+            .max()
+            .unwrap();
+        assert!(alpha(&bitmap, outer, row) + 2 >= around);
+        for radius in spec.radii {
+            assert!(alpha(&bitmap, bake_x(&bitmap, spec.half_size, radius), row) > 0);
+        }
+        check_shadow(&bitmap, GLYPH_RING_DELIMITER_GLOW_COLOR.0, outer);
+        // Nothing past the edge fade.
+        let x = bake_x(&bitmap, spec.half_size, spec.fade_outer) + 1;
+        assert!((x..bitmap.width).all(|x| alpha(&bitmap, x, row) == 0));
+    }
+
+    #[test]
+    fn the_base_disc_is_solid_to_the_rim_then_soft() {
+        let bitmap = bake(&ImageId::MiniSceneBase);
+        assert_square(&bitmap, RADIAL_BAKE_SIDE);
+        assert_tinted(&bitmap, MINI_SCENE_BASE_RGB);
+        // Solid `0.9` out to the rim (`1 / 1.06` of the image radius).
+        for t in [0.0, 0.5, 0.9, 0.93] {
+            assert_eq!(alpha_at_t(&bitmap, t), 230, "{t}");
+        }
+        let soft: Vec<u8> = [0.95, 0.97, 0.99]
+            .into_iter()
+            .map(|t| alpha_at_t(&bitmap, t))
+            .collect();
+        assert!(
+            soft[0] < 230 && soft[1] < soft[0] && soft[2] < soft[1],
+            "{soft:?}"
+        );
+        assert!(alpha_at_t(&bitmap, 1.0) < 20);
+        assert_eq!(alpha(&bitmap, 0, 0), 0);
+        assert_eq!(alpha(&bitmap, 30, 30), 0);
+    }
+
+    #[test]
+    fn a_nebula_image_is_one_nebula_frame() {
+        let image = ImageId::MiniNebula {
+            step: 123,
+            side_px: 40,
+        };
+        assert_eq!(
+            bake(&image),
+            crate::raphael::nebula::render(crate::raphael::nebula::step_ms(123), 40)
+        );
+    }
+}
