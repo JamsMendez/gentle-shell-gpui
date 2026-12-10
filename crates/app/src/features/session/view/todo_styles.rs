@@ -181,7 +181,8 @@ fn panel_card(name: String, count: String, bar: Option<Div>, rows: Vec<AnyElemen
 /// circle (as wide as the block is tall) sits centered; its bottom padding
 /// matches the composer's, so both end on one line. `None` until the
 /// workspace gives it a side. While the page is covered, the scene's still
-/// draws in its place, under what covers it.
+/// draws in its place, under what covers it. The companion's name caption
+/// sits under the scene, outside the page's bounds.
 fn panel_ciel_block(slot: &crate::features::ciel::PanelSlot, cx: &App) -> Option<AnyElement> {
     let (side, page) = slot.shown.clone()?;
     let block = slot.block.clone();
@@ -208,6 +209,7 @@ fn panel_ciel_block(slot: &crate::features::ciel::PanelSlot, cx: &App) -> Option
                     .children(still)
                     .child(page),
             )
+            .child(crate::features::ciel::name_caption(cx))
             .into_any_element(),
     )
 }

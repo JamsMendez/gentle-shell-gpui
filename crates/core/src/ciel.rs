@@ -98,6 +98,9 @@ pub const BLOCK_MAX: f32 = 200.;
 pub const BLOCK_MIN: f32 = 96.;
 /// The room the block takes below its side (its bottom padding).
 pub const BLOCK_PAD: f32 = 8.;
+/// The height of the companion's name caption, one line under the scene
+/// and above the bottom padding.
+pub const BLOCK_CAPTION: f32 = 18.;
 /// The least the content above keeps (the workspace list, the right
 /// sidebar's panel or the task panel's cards; about five rows): it has
 /// priority, so the block yields first.
@@ -111,7 +114,48 @@ pub const LIST_MIN: f32 = 180.;
 /// answer doesn't flip once the block takes its share.
 pub fn block_side(width: f32, list_room: f32) -> Option<f32> {
     let side = width.min(BLOCK_MAX);
-    (side >= BLOCK_MIN && list_room - side - BLOCK_PAD >= LIST_MIN).then_some(side)
+    (side >= BLOCK_MIN && list_room - block_room(side) >= LIST_MIN).then_some(side)
+}
+
+/// The height a block of `side` takes from the content above it: the
+/// scene, the name caption under it and the bottom padding.
+pub fn block_room(side: f32) -> f32 {
+    side + BLOCK_CAPTION + BLOCK_PAD
+}
+
+/// Key of the app's `settings.json`: the name the person gives the
+/// companion (the scene). Missing or empty: the localized default.
+pub const COMPANION_NAME_KEY: &str = "companionName";
+/// The longest companion name kept, in characters.
+pub const COMPANION_NAME_MAX: usize = 32;
+
+/// `text` as a companion name: trimmed and cut to [`COMPANION_NAME_MAX`]
+/// characters (trimmed again after the cut); `None` when nothing is left.
+pub fn companion_name(text: &str) -> Option<String> {
+    let cut: String = text.trim().chars().take(COMPANION_NAME_MAX).collect();
+    let name = cut.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The name saved under [`COMPANION_NAME_KEY`], kept as [`companion_name`]
+/// keeps it; `None` for anything but a non-empty string.
+pub fn saved_companion_name(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .and_then(companion_name)
+}
+
+/// The saved value of a companion name (`null` removes it).
+pub fn companion_name_json(name: Option<&str>) -> serde_json::Value {
+    name.map_or(serde_json::Value::Null, |name| {
+        serde_json::Value::String(name.to_string())
+    })
+}
+
+/// The name the caption shows: the saved one, or `default` (the
+/// interface language's "Companion").
+pub fn companion_caption<'a>(saved: Option<&'a str>, default: &'a str) -> &'a str {
+    saved.unwrap_or(default)
 }
 
 /// What an agent tab is doing, as far as its scene cares: whether its turn
@@ -1294,14 +1338,73 @@ mod tests {
         assert_eq!(block_side(BLOCK_MIN - 1., 1000.), None);
     }
 
-    /// The workspace list keeps at least [`LIST_MIN`] under the block; the
-    /// block yields first.
+    /// The workspace list keeps at least [`LIST_MIN`] under the block, its
+    /// companion's name caption counted; the block yields first.
     #[test]
     fn the_list_keeps_its_room_before_the_block_shows() {
         let side = 180.;
-        let exact = LIST_MIN + side + BLOCK_PAD;
+        let exact = LIST_MIN + side + BLOCK_CAPTION + BLOCK_PAD;
         assert_eq!(block_side(side, exact), Some(side));
         assert_eq!(block_side(side, exact - 1.), None);
         assert_eq!(block_side(side, 0.), None);
+    }
+
+    /// The block's room: the scene's square, the name caption under it and
+    /// the bottom padding.
+    #[test]
+    fn the_blocks_room_counts_the_name_caption() {
+        const { assert!(BLOCK_CAPTION > 0.) };
+        assert_eq!(block_room(120.), 120. + BLOCK_CAPTION + BLOCK_PAD);
+        let side = 150.;
+        assert_eq!(block_side(side, LIST_MIN + block_room(side)), Some(side));
+        assert_eq!(
+            block_side(side, LIST_MIN + side + BLOCK_PAD),
+            None,
+            "without room for the caption, no block"
+        );
+    }
+
+    #[test]
+    fn the_companion_name_is_trimmed_and_kept_to_32_characters() {
+        assert_eq!(COMPANION_NAME_KEY, "companionName");
+        assert_eq!(COMPANION_NAME_MAX, 32);
+        assert_eq!(companion_name("  Ciel  "), Some("Ciel".to_string()));
+        assert_eq!(companion_name(""), None);
+        assert_eq!(companion_name("   \t "), None, "only spaces is empty");
+        let exact = "a".repeat(32);
+        assert_eq!(companion_name(&exact), Some(exact.clone()));
+        assert_eq!(companion_name(&"b".repeat(40)), Some("b".repeat(32)));
+        // Characters, not bytes: a name in any script keeps 32 of them.
+        let wide = "ñ".repeat(33);
+        assert_eq!(companion_name(&wide), Some("ñ".repeat(32)));
+        // Cut at 32, then trimmed again: no trailing space.
+        let spaced = format!("{} x", "c".repeat(31));
+        assert_eq!(companion_name(&spaced), Some("c".repeat(31)));
+    }
+
+    #[test]
+    fn a_saved_companion_name_is_a_non_empty_string() {
+        assert_eq!(saved_companion_name(None), None);
+        assert_eq!(saved_companion_name(Some(&json!(null))), None);
+        assert_eq!(saved_companion_name(Some(&json!(7))), None);
+        assert_eq!(saved_companion_name(Some(&json!("  "))), None);
+        assert_eq!(
+            saved_companion_name(Some(&json!(" Aria "))),
+            Some("Aria".to_string())
+        );
+        assert_eq!(
+            saved_companion_name(Some(&json!("d".repeat(50)))),
+            Some("d".repeat(32)),
+            "a hand-edited long name is cut"
+        );
+        assert_eq!(companion_name_json(Some("Aria")), json!("Aria"));
+        assert_eq!(companion_name_json(None), json!(null));
+    }
+
+    #[test]
+    fn the_caption_shows_the_saved_name_or_the_default() {
+        assert_eq!(companion_caption(Some("Aria"), "Companion"), "Aria");
+        assert_eq!(companion_caption(None, "Companion"), "Companion");
+        assert_eq!(companion_caption(None, "Compañero"), "Compañero");
     }
 }

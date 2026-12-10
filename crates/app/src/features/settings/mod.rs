@@ -115,6 +115,9 @@ pub struct SettingsView {
     custom_background: theme::BackgroundControls,
     /// Why the last Ciel alert sound picked wasn't imported.
     ciel_sound_note: Option<String>,
+    /// The companion's name, as typed (saved as it changes).
+    companion_name: Entity<InputState>,
+    _companion_name: Subscription,
     /// Panel borders' custom color picker.
     panel_border_color: theme::PanelBorderColor,
     /// Pending background-helper policy command and its feedback.
@@ -243,6 +246,32 @@ impl SettingsView {
                 }
             },
         );
+        let companion_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::shared::language::text(
+                    cx,
+                    "workspace.companion.default_name",
+                ))
+                .default_value(crate::features::ciel::companion_name(cx).unwrap_or_default())
+        });
+        let companion_name_subscription = cx.subscribe_in(
+            &companion_name,
+            window,
+            |_, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    crate::features::ciel::set_companion_name(&text, cx);
+                }
+                // Done typing: the field shows the name as kept.
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    let kept = crate::features::ciel::companion_name(cx).unwrap_or_default();
+                    if input.read(cx).value() != kept.as_str() {
+                        input.update(cx, |state, cx| state.set_value(kept, window, cx));
+                    }
+                }
+                InputEvent::Focus => {}
+            },
+        );
         let setup = cx.new(|cx| {
             #[cfg(test)]
             if cx.has_global::<InertSettingsProbes>() {
@@ -313,6 +342,8 @@ impl SettingsView {
             glass: theme::GlassSliders::new(cx),
             custom_background: theme::BackgroundControls::new(cx),
             ciel_sound_note: None,
+            companion_name,
+            _companion_name: companion_name_subscription,
             panel_border_color: theme::PanelBorderColor::new(window, cx),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
@@ -378,6 +409,9 @@ impl SettingsView {
         let themes = crate::shared::language::text(cx, "settings.appearance.themes.search");
         self.theme_search
             .update(cx, |state, cx| state.set_placeholder(themes, window, cx));
+        let companion = crate::shared::language::text(cx, "workspace.companion.default_name");
+        self.companion_name
+            .update(cx, |state, cx| state.set_placeholder(companion, window, cx));
         self.fonts.refresh_placeholder(window, cx);
         self.keymap.refresh_placeholder(window, cx);
         self.bug_report.refresh_placeholder(window, cx);
