@@ -223,6 +223,9 @@ struct Pane {
     /// The Ciel scene its agent shows (`SessionView::ciel_scene`); idle
     /// for every other pane.
     scene: gentle_core::ciel::Scene,
+    /// How many of its agent's tool calls failed (`SessionView::tool_failures`),
+    /// for the scene's alert; 0 for every other pane.
+    failures: u64,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
     /// Its agent's task list, for the ring on its tab.
@@ -262,13 +265,14 @@ impl Pane {
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
-        let (running, scene, needs_you, todo) = self.session.as_ref().map_or(
-            (false, gentle_core::ciel::Scene::Idle, false, None),
+        let (running, scene, failures, needs_you, todo) = self.session.as_ref().map_or(
+            (false, gentle_core::ciel::Scene::Idle, 0, false, None),
             |s| {
                 let s = s.read(cx);
                 (
                     s.is_running(),
                     s.ciel_scene(),
+                    s.tool_failures(),
                     s.needs_you(),
                     s.todo_brief(cx),
                 )
@@ -277,11 +281,13 @@ impl Pane {
         let changed = title != self.title
             || running != self.running
             || scene != self.scene
+            || failures != self.failures
             || needs_you != self.needs_you
             || todo != self.todo;
         self.title = title;
         self.running = running;
         self.scene = scene;
+        self.failures = failures;
         self.needs_you = needs_you;
         self.todo = todo;
         changed

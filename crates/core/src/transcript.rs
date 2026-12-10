@@ -189,6 +189,8 @@ pub struct Transcript {
     running_shells: usize,
     /// Tool items still [`ToolStatus::Running`].
     running_tools: usize,
+    /// See [`Transcript::tool_failures`].
+    tool_failures: u64,
 }
 
 impl Default for Transcript {
@@ -206,6 +208,7 @@ impl Default for Transcript {
             }),
             running_shells: 0,
             running_tools: 0,
+            tool_failures: 0,
         }
     }
 }
@@ -252,6 +255,12 @@ impl Transcript {
     /// How many tool calls are still running.
     pub fn running_tools(&self) -> usize {
         self.running_tools
+    }
+
+    /// How many running tool calls ended with an error, as they ended (a
+    /// stopped turn or a loaded conversation adds none).
+    pub fn tool_failures(&self) -> u64 {
+        self.tool_failures
     }
 
     /// Item `ix` changed (or was added).
@@ -366,6 +375,9 @@ impl Transcript {
                     effects.files_touched = matches!(name.as_str(), "edit" | "write" | "bash");
                     if was_running {
                         self.running_tools = self.running_tools.saturating_sub(1);
+                        if failed {
+                            self.tool_failures += 1;
+                        }
                     }
                     self.touch(ix);
                 }
@@ -1290,6 +1302,33 @@ mod tests {
         ));
         assert!(matches!(t.items[shell], Item::Shell { running: false, .. }));
         assert_eq!(t.take_dirty().map(|d| d.from), Some(0));
+    }
+
+    #[test]
+    fn tool_failures_count_live_failed_ends_only() {
+        let mut t = Transcript::default();
+        apply_all(
+            &mut t,
+            &[
+                json!({"type":"tool_execution_start","toolCallId":"a","toolName":"bash","args":{}}),
+                json!({"type":"tool_execution_start","toolCallId":"b","toolName":"read","args":{}}),
+                json!({"type":"tool_execution_end","toolCallId":"b","isError":false,"result":{}}),
+            ],
+        );
+        assert_eq!(t.tool_failures(), 0);
+        let end = json!({"type":"tool_execution_end","toolCallId":"a","isError":true,"result":{}});
+        t.apply(&end);
+        assert_eq!(t.tool_failures(), 1);
+        // The same end again is no new failure.
+        t.apply(&end);
+        assert_eq!(t.tool_failures(), 1);
+
+        // A stopped turn fails what still ran, but nothing went wrong.
+        t.apply(
+            &json!({"type":"tool_execution_start","toolCallId":"c","toolName":"bash","args":{}}),
+        );
+        t.apply(&json!({"type":"agent_settled","aborted":true}));
+        assert_eq!(t.tool_failures(), 1);
     }
 
     #[test]

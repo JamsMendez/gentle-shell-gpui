@@ -1634,6 +1634,7 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     scene: gentle_core::ciel::Scene::Idle,
+                    failures: 0,
                     needs_you: false,
                     todo: None,
                     _subscriptions: Vec::new(),

@@ -200,10 +200,240 @@ pub const HOST_STYLE: &str = "html.scene-mini{background:transparent!important}\
 /// `<scene>/index.html`).
 pub const HOST_STYLE_LINK: &str = r#"<link rel="stylesheet" href="../shared/host.css" />"#;
 
+/// Where the host script is served from.
+pub const HOST_SCRIPT_PATH: &str = "shared/host.js";
+
+/// The host script: `cielSound(kind)` plays the alert's imported sound
+/// once ([`sound_path`]), and a page that loads with `sound=<kind>` in its
+/// fragment ([`scene_path_with_sound`]) plays it as it loads. A sound that
+/// is missing or can't play stays silent.
+pub const HOST_SCRIPT: &str = "(function(){window.cielSound=function(k){try{var a=new Audio(\"/sounds/\"+encodeURIComponent(k));var p=a.play();if(p&&p.catch)p.catch(function(){})}catch(e){}};var m=/[#&]sound=(failed|warning)(?:&|$)/.exec(location.hash);if(m)window.cielSound(m[1])})();\n";
+
+/// The `<script>` [`rewrite_document`] adds to a scene's head (relative to
+/// `<scene>/index.html`), after [`HOST_STYLE_LINK`].
+pub const HOST_SCRIPT_TAG: &str = r#"<script src="../shared/host.js"></script>"#;
+
 /// The path (relative to the scene origin) a scene loads at: its mini
 /// variant at 30 frames per second.
 pub fn scene_path(scene: Scene) -> String {
     format!("{}/index.html?variant=mini&fps=30", scene.name())
+}
+
+/// An alert the scene draws over itself (CielScenes `alert-overlay.js`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    /// A tool call failed (a test, a command, a read).
+    Failed,
+    /// A decision waits for the user.
+    Warning,
+}
+
+impl Alert {
+    pub const ALL: [Alert; 2] = [Alert::Failed, Alert::Warning];
+
+    /// Key of the app's `settings.json`: the name of the alert's imported
+    /// sound in [`SOUNDS_DIR`] (absent: silent).
+    pub fn sound_key(self) -> &'static str {
+        match self {
+            Alert::Failed => "cielFailedSound",
+            Alert::Warning => "cielWarningSound",
+        }
+    }
+
+    /// The overlay's name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Alert::Failed => "failed",
+            Alert::Warning => "warning",
+        }
+    }
+}
+
+/// How long the page shows an alert, in milliseconds: a failure a few
+/// seconds; a warning as long as the decision waits (an hour, taken down
+/// as soon as it is answered).
+pub fn alert_ms(alert: Alert) -> u64 {
+    match alert {
+        Alert::Failed => 5_000,
+        Alert::Warning => 3_600_000,
+    }
+}
+
+/// What the scene's agent shows an alert for: how many of its tool calls
+/// failed so far ([`Transcript::tool_failures`](crate::transcript::Transcript::tool_failures))
+/// and whether a decision waits for the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlertSignals {
+    pub failures: u64,
+    pub waiting: bool,
+}
+
+/// A change to the alert on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertChange {
+    Show(Alert),
+    Hide,
+}
+
+/// What the alert does when the scene's agent goes from `before` to `now`
+/// while `showing` is on the page. `before` is `None` when the scene just
+/// started following this agent (another tab): failures it had before
+/// show nothing, and the last agent's alert goes. A new failure shows
+/// [`Alert::Failed`], which beats a warning; a decision that starts
+/// waiting shows [`Alert::Warning`] until it is answered.
+pub fn alert_change(
+    before: Option<AlertSignals>,
+    now: AlertSignals,
+    showing: Option<Alert>,
+) -> Option<AlertChange> {
+    if before.is_some_and(|before| now.failures > before.failures) {
+        return Some(AlertChange::Show(Alert::Failed));
+    }
+    let rose = now.waiting && before.is_none_or(|before| !before.waiting);
+    match showing {
+        Some(Alert::Failed) if before.is_some() => None,
+        Some(Alert::Warning) if now.waiting && before.is_some() => None,
+        _ if rose => Some(AlertChange::Show(Alert::Warning)),
+        Some(_) if before.is_none() || !now.waiting => Some(AlertChange::Hide),
+        _ => None,
+    }
+}
+
+/// The script that applies `change` to a loaded scene page (through the
+/// overlay's `cielinuxAlertCommand`; nothing when the page has none).
+pub fn alert_script(change: AlertChange) -> String {
+    let command = match change {
+        AlertChange::Show(alert) => format!(
+            r#"{{"type":"show","kind":"{}","duration":{}}}"#,
+            alert.name(),
+            alert_ms(alert)
+        ),
+        AlertChange::Hide => r#"{"type":"hide"}"#.to_string(),
+    };
+    format!("window.cielinuxAlertCommand&&cielinuxAlertCommand('{command}')")
+}
+
+/// [`scene_path`], showing `alert` for its remaining milliseconds as the
+/// page loads (the overlay's `#kind=…&duration=…`): a scene that changes
+/// while an alert shows keeps it.
+pub fn scene_path_with_alert(scene: Scene, alert: Option<(Alert, u64)>) -> String {
+    let path = scene_path(scene);
+    match alert {
+        Some((alert, ms)) => format!("{path}#kind={}&duration={ms}", alert.name()),
+        None => path,
+    }
+}
+
+/// The folder, next to the app's `settings.json`, the imported alert
+/// sounds are copied into. No sound ships with the app.
+pub const SOUNDS_DIR: &str = "ciel-sounds";
+
+/// The kinds of file an alert sound can be (lowercase extensions).
+pub const SOUND_EXTENSIONS: [&str; 3] = ["wav", "mp3", "ogg"];
+
+/// The largest sound file imported: the page reads it whole each time.
+pub const SOUND_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The name a sound imported from `source` gets in [`SOUNDS_DIR`]: the
+/// alert's name with the source's extension, lowercase
+/// (`Boom.WAV` → `failed.wav`). `None` when it isn't a WAV, MP3 or OGG.
+pub fn sound_file_name(alert: Alert, source: &std::path::Path) -> Option<String> {
+    let extension = source.extension()?.to_str()?.to_ascii_lowercase();
+    SOUND_EXTENSIONS
+        .contains(&extension.as_str())
+        .then(|| format!("{}.{extension}", alert.name()))
+}
+
+/// The sound saved for `alert` (its [`Alert::sound_key`] value): only one
+/// of the names [`sound_file_name`] gives it, so the setting never names
+/// another file. `None` (silent) for anything else, or nothing.
+pub fn saved_sound(alert: Alert, value: Option<&serde_json::Value>) -> Option<String> {
+    let name = value?.as_str()?;
+    let extension = name.strip_prefix(alert.name())?.strip_prefix('.')?;
+    SOUND_EXTENSIONS
+        .contains(&extension)
+        .then(|| name.to_string())
+}
+
+/// The Content-Type of an imported sound, by its extension.
+pub fn sound_content_type(name: &str) -> Option<&'static str> {
+    Some(match name.rsplit_once('.')?.1 {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        _ => return None,
+    })
+}
+
+/// Where the scene origin serves `alert`'s imported sound.
+pub fn sound_path(alert: Alert) -> String {
+    format!("sounds/{}", alert.name())
+}
+
+/// The alert whose sound `path` (a request's path, without its leading
+/// `/`) asks for.
+pub fn sound_request(path: &str) -> Option<Alert> {
+    Alert::ALL
+        .into_iter()
+        .find(|alert| sound_path(*alert) == path)
+}
+
+/// The script that plays `alert`'s sound once on a loaded scene page
+/// (through the host script's `cielSound`).
+pub fn sound_script(alert: Alert) -> String {
+    format!("window.cielSound&&cielSound('{}')", alert.name())
+}
+
+/// [`scene_path_with_alert`], also playing `sound` once as the page loads.
+pub fn scene_path_with_sound(
+    scene: Scene,
+    alert: Option<(Alert, u64)>,
+    sound: Option<Alert>,
+) -> String {
+    let path = scene_path_with_alert(scene, alert);
+    match sound {
+        Some(sound) if alert.is_some() => format!("{path}&sound={}", sound.name()),
+        Some(sound) => format!("{path}#sound={}", sound.name()),
+        None => path,
+    }
+}
+
+/// How often the scene's still is taken again while it shows, at most.
+pub const STILL_EVERY_MS: u64 = 2000;
+
+/// How long a page that started loading gets to draw before its still is
+/// taken.
+pub const STILL_SETTLE_MS: u64 = 1000;
+
+/// What decides whether the scene's still is taken now: the picture drawn
+/// in its place while something covers its native view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StillClock {
+    /// The page runs and shows, uncovered: only then is it on screen to
+    /// take.
+    pub visible: bool,
+    /// The app's window is the active one.
+    pub window_active: bool,
+    /// A still was asked for and hasn't come back.
+    pub taking: bool,
+    /// Milliseconds since the page showing started loading.
+    pub since_load_ms: u64,
+    /// Milliseconds since this page's last still was asked for; `None`
+    /// when it has none yet.
+    pub since_still_ms: Option<u64>,
+}
+
+/// Take the scene's still now: once a visible page has had time to draw,
+/// then again every [`STILL_EVERY_MS`] while the window is active. One at
+/// a time, and none while the page is hidden, off or covered.
+pub fn still_due(clock: StillClock) -> bool {
+    if !clock.visible || clock.taking || clock.since_load_ms < STILL_SETTLE_MS {
+        return false;
+    }
+    match clock.since_still_ms {
+        None => true,
+        Some(ms) => clock.window_active && ms >= STILL_EVERY_MS,
+    }
 }
 
 /// The Content-Type of a servable file, by extension.
@@ -253,13 +483,17 @@ pub fn is_scene_document(path: &str) -> bool {
 }
 
 /// A scene page adapted to the app: the first CSP meta tag's `qrc:`
-/// sources become `'self'` (every other directive untouched), and the head
-/// links [`HOST_STYLE_PATH`] once. Every other byte is kept.
+/// sources become `'self'` and, unless it names its own, `media-src
+/// 'self'` is added for the alert sounds (every other directive
+/// untouched); the head links [`HOST_STYLE_PATH`] and [`HOST_SCRIPT_PATH`]
+/// once. Every other byte is kept.
 pub fn rewrite_document(html: &str) -> String {
     let mut out = rewrite_csp(html);
-    if !out.contains(HOST_STYLE_LINK) {
-        let at = find_ignore_case(&out, "</head>").unwrap_or(0);
-        out.insert_str(at, HOST_STYLE_LINK);
+    for tag in [HOST_STYLE_LINK, HOST_SCRIPT_TAG] {
+        if !out.contains(tag) {
+            let at = find_ignore_case(&out, "</head>").unwrap_or(0);
+            out.insert_str(at, tag);
+        }
     }
     out
 }
@@ -277,12 +511,34 @@ fn rewrite_csp(html: &str) -> String {
             && let Some(open) = tag.find("content=\"").map(|at| start + at + 9)
             && let Some(close) = lower[open..end].find('"').map(|at| open + at)
         {
-            let policy = replace_qrc(&html[open..close]);
+            let policy = with_media(replace_qrc(&html[open..close]));
             return format!("{}{}{}", &html[..open], policy, &html[close..]);
         }
         from = end;
     }
     html.to_string()
+}
+
+/// `policy` with `media-src 'self'` at its end, unless it has a
+/// `media-src` directive already.
+fn with_media(policy: String) -> String {
+    let named = policy.split(';').any(|directive| {
+        directive
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("media-src"))
+    });
+    if named {
+        return policy;
+    }
+    let kept = policy.trim_end();
+    let separator = if kept.is_empty() || kept.ends_with(';') {
+        ""
+    } else {
+        ";"
+    };
+    let space = if kept.is_empty() { "" } else { " " };
+    format!("{kept}{separator}{space}media-src 'self'")
 }
 
 /// Every `qrc:` source in `policy` (not part of a longer word) as `'self'`.
@@ -317,7 +573,8 @@ pub struct Response<'a> {
 }
 
 impl Response<'_> {
-    fn not_found() -> Self {
+    /// The answer to anything that isn't there.
+    pub fn not_found() -> Self {
         Response {
             status: 404,
             content_type: None,
@@ -339,6 +596,13 @@ pub fn respond<'a>(path: &str, file: impl Fn(&str) -> Option<&'a [u8]>) -> Respo
             status: 200,
             content_type,
             body: Cow::Borrowed(HOST_STYLE.as_bytes()),
+        };
+    }
+    if path == HOST_SCRIPT_PATH {
+        return Response {
+            status: 200,
+            content_type,
+            body: Cow::Borrowed(HOST_SCRIPT.as_bytes()),
         };
     }
     let Some(bytes) = file(path) else {
@@ -372,6 +636,311 @@ mod tests {
 
     fn scene_of(transcript: &Transcript) -> Scene {
         scene_for(&AgentActivity::of(transcript))
+    }
+
+    fn signals(failures: u64, waiting: bool) -> AlertSignals {
+        AlertSignals { failures, waiting }
+    }
+
+    #[test]
+    fn a_new_failure_shows_the_failed_alert() {
+        let before = Some(signals(2, false));
+        assert_eq!(
+            alert_change(before, signals(3, false), None),
+            Some(AlertChange::Show(Alert::Failed))
+        );
+        // Over a warning too: a failure beats it.
+        assert_eq!(
+            alert_change(
+                Some(signals(0, true)),
+                signals(1, true),
+                Some(Alert::Warning)
+            ),
+            Some(AlertChange::Show(Alert::Failed))
+        );
+        assert_eq!(alert_change(before, signals(2, false), None), None);
+    }
+
+    #[test]
+    fn failures_an_agent_had_before_it_was_watched_show_nothing() {
+        assert_eq!(alert_change(None, signals(4, false), None), None);
+        // A new conversation starts counting again: no alert.
+        assert_eq!(
+            alert_change(Some(signals(4, false)), signals(0, false), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_decision_shows_the_warning_while_it_waits() {
+        assert_eq!(
+            alert_change(Some(signals(0, false)), signals(0, true), None),
+            Some(AlertChange::Show(Alert::Warning))
+        );
+        // Watching an agent that already waits.
+        assert_eq!(
+            alert_change(None, signals(0, true), None),
+            Some(AlertChange::Show(Alert::Warning))
+        );
+        // Still waiting: shown already.
+        assert_eq!(
+            alert_change(
+                Some(signals(0, true)),
+                signals(0, true),
+                Some(Alert::Warning)
+            ),
+            None
+        );
+        // Answered: it goes.
+        assert_eq!(
+            alert_change(
+                Some(signals(0, true)),
+                signals(0, false),
+                Some(Alert::Warning)
+            ),
+            Some(AlertChange::Hide)
+        );
+        // A failure on screen keeps its turn.
+        assert_eq!(
+            alert_change(
+                Some(signals(1, false)),
+                signals(1, true),
+                Some(Alert::Failed)
+            ),
+            None
+        );
+        assert_eq!(
+            alert_change(
+                Some(signals(1, true)),
+                signals(1, false),
+                Some(Alert::Failed)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn watching_another_agent_drops_the_last_ones_alert() {
+        assert_eq!(
+            alert_change(None, signals(0, false), Some(Alert::Failed)),
+            Some(AlertChange::Hide)
+        );
+        assert_eq!(
+            alert_change(None, signals(0, false), Some(Alert::Warning)),
+            Some(AlertChange::Hide)
+        );
+    }
+
+    #[test]
+    fn alerts_reach_the_page_as_its_commands_and_address() {
+        assert_eq!(
+            alert_script(AlertChange::Show(Alert::Failed)),
+            r#"window.cielinuxAlertCommand&&cielinuxAlertCommand('{"type":"show","kind":"failed","duration":5000}')"#
+        );
+        assert_eq!(
+            alert_script(AlertChange::Show(Alert::Warning)),
+            r#"window.cielinuxAlertCommand&&cielinuxAlertCommand('{"type":"show","kind":"warning","duration":3600000}')"#
+        );
+        assert_eq!(
+            alert_script(AlertChange::Hide),
+            r#"window.cielinuxAlertCommand&&cielinuxAlertCommand('{"type":"hide"}')"#
+        );
+        assert_eq!(
+            scene_path_with_alert(Scene::Idle, Some((Alert::Failed, 1200))),
+            "idle/index.html?variant=mini&fps=30#kind=failed&duration=1200"
+        );
+        assert_eq!(
+            scene_path_with_alert(Scene::Processing, None),
+            scene_path(Scene::Processing)
+        );
+        assert_eq!(alert_ms(Alert::Failed), 5000);
+        assert_eq!(alert_ms(Alert::Warning), 3_600_000);
+    }
+
+    #[test]
+    fn each_alerts_sound_has_its_settings_key() {
+        assert_eq!(Alert::Failed.sound_key(), "cielFailedSound");
+        assert_eq!(Alert::Warning.sound_key(), "cielWarningSound");
+        assert_eq!(Alert::ALL, [Alert::Failed, Alert::Warning]);
+        assert_eq!(SOUNDS_DIR, "ciel-sounds");
+        assert_eq!(SOUND_EXTENSIONS, ["wav", "mp3", "ogg"]);
+        assert_eq!(SOUND_MAX_BYTES, 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn an_imported_sound_is_named_after_its_alert_and_kind_of_file() {
+        use std::path::Path;
+        assert_eq!(
+            sound_file_name(Alert::Failed, Path::new("/home/me/Boom.WAV")),
+            Some("failed.wav".to_string())
+        );
+        assert_eq!(
+            sound_file_name(Alert::Warning, Path::new("C:/Sounds/ding.mp3")),
+            Some("warning.mp3".to_string())
+        );
+        assert_eq!(
+            sound_file_name(Alert::Failed, Path::new("chime.Ogg")),
+            Some("failed.ogg".to_string())
+        );
+        for source in ["song.flac", "noext", "a.wav.txt", "/x/.wav", "clip.mp4", ""] {
+            assert_eq!(
+                sound_file_name(Alert::Failed, Path::new(source)),
+                None,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_sound_is_only_its_alerts_own_file() {
+        assert_eq!(
+            saved_sound(Alert::Failed, Some(&json!("failed.wav"))),
+            Some("failed.wav".to_string())
+        );
+        assert_eq!(
+            saved_sound(Alert::Warning, Some(&json!("warning.ogg"))),
+            Some("warning.ogg".to_string())
+        );
+        assert_eq!(saved_sound(Alert::Failed, None), None, "absent: silent");
+        for value in [
+            json!(null),
+            json!(""),
+            json!("warning.wav"),
+            json!("failed.flac"),
+            json!("failed.WAV"),
+            json!("../failed.wav"),
+            json!("x/failed.wav"),
+            json!("failed.wav "),
+            json!(1),
+            json!({"name": "failed.wav"}),
+        ] {
+            assert_eq!(saved_sound(Alert::Failed, Some(&value)), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn sounds_are_served_by_alert_with_their_audio_type() {
+        assert_eq!(sound_path(Alert::Failed), "sounds/failed");
+        assert_eq!(sound_path(Alert::Warning), "sounds/warning");
+        assert_eq!(sound_request("sounds/failed"), Some(Alert::Failed));
+        assert_eq!(sound_request("sounds/warning"), Some(Alert::Warning));
+        for path in [
+            "sounds/",
+            "sounds",
+            "sounds/failed.wav",
+            "sounds/other",
+            "/sounds/failed",
+            "sounds/failed/x",
+            "shared/sounds/failed",
+        ] {
+            assert_eq!(sound_request(path), None, "{path}");
+            assert_eq!(resolve(path), None, "{path}");
+        }
+        assert_eq!(sound_content_type("failed.wav"), Some("audio/wav"));
+        assert_eq!(sound_content_type("warning.mp3"), Some("audio/mpeg"));
+        assert_eq!(sound_content_type("failed.ogg"), Some("audio/ogg"));
+        assert_eq!(sound_content_type("failed.flac"), None);
+        assert_eq!(sound_content_type("failed"), None);
+    }
+
+    #[test]
+    fn a_sound_reaches_the_page_as_a_command_or_on_its_address() {
+        assert_eq!(
+            sound_script(Alert::Failed),
+            "window.cielSound&&cielSound('failed')"
+        );
+        assert_eq!(
+            sound_script(Alert::Warning),
+            "window.cielSound&&cielSound('warning')"
+        );
+        assert_eq!(
+            scene_path_with_sound(
+                Scene::Idle,
+                Some((Alert::Failed, 5000)),
+                Some(Alert::Failed)
+            ),
+            "idle/index.html?variant=mini&fps=30#kind=failed&duration=5000&sound=failed"
+        );
+        assert_eq!(
+            scene_path_with_sound(Scene::Explorer, None, Some(Alert::Warning)),
+            "explorer/index.html?variant=mini&fps=30#sound=warning"
+        );
+        assert_eq!(
+            scene_path_with_sound(Scene::Processing, Some((Alert::Warning, 10)), None),
+            scene_path_with_alert(Scene::Processing, Some((Alert::Warning, 10)))
+        );
+    }
+
+    #[test]
+    fn the_host_script_plays_the_sounds() {
+        assert_eq!(resolve(HOST_SCRIPT_PATH), Some(HOST_SCRIPT_PATH));
+        let script = respond(HOST_SCRIPT_PATH, files);
+        assert_eq!(script.status, 200);
+        assert_eq!(script.content_type, Some("text/javascript; charset=utf-8"));
+        assert_eq!(script.body.as_ref(), HOST_SCRIPT.as_bytes());
+        assert!(HOST_SCRIPT.contains("window.cielSound="));
+        assert!(HOST_SCRIPT.contains("new Audio(\"/sounds/\""));
+        assert!(HOST_SCRIPT.contains("sound=(failed|warning)"));
+        assert_eq!(
+            HOST_SCRIPT_TAG,
+            r#"<script src="../shared/host.js"></script>"#
+        );
+    }
+
+    fn clock(since_load_ms: u64, since_still_ms: Option<u64>) -> StillClock {
+        StillClock {
+            visible: true,
+            window_active: true,
+            taking: false,
+            since_load_ms,
+            since_still_ms,
+        }
+    }
+
+    #[test]
+    fn a_shown_scene_takes_its_first_still_once_it_has_drawn() {
+        assert!(!still_due(clock(0, None)), "just started loading");
+        assert!(!still_due(clock(STILL_SETTLE_MS - 1, None)));
+        assert!(still_due(clock(STILL_SETTLE_MS, None)));
+        // The first one comes even with the window in the background.
+        let background = StillClock {
+            window_active: false,
+            ..clock(STILL_SETTLE_MS, None)
+        };
+        assert!(still_due(background));
+    }
+
+    #[test]
+    fn the_still_is_taken_again_at_most_every_two_seconds_while_active() {
+        let at = |ms| clock(60_000, Some(ms));
+        assert!(!still_due(at(0)));
+        assert!(!still_due(at(STILL_EVERY_MS - 1)));
+        assert!(still_due(at(STILL_EVERY_MS)));
+        assert!(still_due(at(STILL_EVERY_MS * 10)));
+        let background = StillClock {
+            window_active: false,
+            ..at(STILL_EVERY_MS * 10)
+        };
+        assert!(!still_due(background), "no refresh in the background");
+    }
+
+    #[test]
+    fn no_still_is_taken_while_covered_hidden_or_already_taking() {
+        let hidden = StillClock {
+            visible: false,
+            ..clock(60_000, None)
+        };
+        assert!(!still_due(hidden));
+        let hidden_stale = StillClock {
+            visible: false,
+            ..clock(60_000, Some(60_000))
+        };
+        assert!(!still_due(hidden_stale));
+        let taking = StillClock {
+            taking: true,
+            ..clock(60_000, None)
+        };
+        assert!(!still_due(taking));
     }
 
     #[test]
@@ -482,15 +1051,33 @@ mod tests {
         let out = rewrite_document(PAGE);
         assert!(!out.contains("qrc:"));
         assert!(out.contains(
-            "content=\"default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'\""
+            "content=\"default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; media-src 'self'\""
         ));
+    }
+
+    #[test]
+    fn rewrite_lets_the_page_play_its_own_sounds_once() {
+        let out = rewrite_document(PAGE);
+        assert_eq!(out.matches("media-src").count(), 1);
+        assert_eq!(rewrite_document(&out).matches("media-src").count(), 1);
+        // A policy that names its media sources keeps them.
+        let page = "<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; media-src 'none';\"></head>";
+        assert!(
+            rewrite_document(page).contains("content=\"default-src 'none'; media-src 'none';\"")
+        );
+        // A trailing separator isn't doubled.
+        let page = "<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';\"></head>";
+        assert!(
+            rewrite_document(page).contains("content=\"default-src 'none'; media-src 'self'\"")
+        );
     }
 
     #[test]
     fn rewrite_links_the_host_stylesheet_once_in_the_head() {
         let out = rewrite_document(PAGE);
         assert_eq!(out.matches(HOST_STYLE_LINK).count(), 1);
-        assert!(out.contains(&format!("{HOST_STYLE_LINK}</head>")));
+        assert_eq!(out.matches(HOST_SCRIPT_TAG).count(), 1);
+        assert!(out.contains(&format!("{HOST_STYLE_LINK}{HOST_SCRIPT_TAG}</head>")));
         let again = rewrite_document(&out);
         assert_eq!(again, out);
     }
@@ -500,7 +1087,11 @@ mod tests {
         let out = rewrite_document(PAGE);
         let expected = PAGE
             .replace("qrc:", "'self'")
-            .replace("</head>", &format!("{HOST_STYLE_LINK}</head>"));
+            .replace("frame-src 'none'", "frame-src 'none'; media-src 'self'")
+            .replace(
+                "</head>",
+                &format!("{HOST_STYLE_LINK}{HOST_SCRIPT_TAG}</head>"),
+            );
         assert_eq!(out, expected);
     }
 
@@ -508,7 +1099,7 @@ mod tests {
     fn rewrite_leaves_qrc_outside_the_policy_and_inside_words() {
         let page = "<head><meta http-equiv=\"content-security-policy\" content=\"script-src qrc: xqrc:\"><script>var a='qrc:';</script></head>";
         let out = rewrite_document(page);
-        assert!(out.contains("content=\"script-src 'self' xqrc:\""));
+        assert!(out.contains("content=\"script-src 'self' xqrc:; media-src 'self'\""));
         assert!(out.contains("var a='qrc:';"));
     }
 

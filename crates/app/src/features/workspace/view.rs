@@ -2310,6 +2310,7 @@ exec /bin/cat >/dev/null
                                 title: "Terminal".into(),
                                 running: false,
                                 scene: gentle_core::ciel::Scene::Idle,
+                                failures: 0,
                                 needs_you: false,
                                 todo: None,
                                 _subscriptions: Vec::new(),

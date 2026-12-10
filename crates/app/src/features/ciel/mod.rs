@@ -7,17 +7,32 @@
 //! or the task panel) is a setting (`cielScene`, off by default) kept here;
 //! the block itself is the workspace's (`workspace::sidebars::ciel`), which
 //! lends a task panel a [`PanelSlot`] to draw it in.
+//!
+//! The alert sounds are the person's own (none ships with the app): a file
+//! picked in Configuration is copied into `ciel-sounds/` next to the app's
+//! `settings.json` (`failed.<ext>`, `warning.<ext>`), its name saved there
+//! (`cielFailedSound`, `cielWarningSound`), and served on the scene origin
+//! (`sounds/<kind>`), where the page plays it.
+//!
+//! The page's native view draws above GPUI, so it steps aside while
+//! something covers it; in its place the block draws the scene's still
+//! ([`still_layer`]), a picture of the page taken while it showed
+//! ([`decode_still`]), so a dialog, a menu or a tooltip draws over the
+//! scene instead of over an empty block.
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use std::collections::HashMap;
 
 use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Bounds, Context, Entity, Global, IntoElement,
-    ParentElement as _, Pixels, Render, Styled as _, Window, WindowId, canvas, div,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, Global, ImageSource,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, RenderImage,
+    Styled as _, Window, WindowId, canvas, div, img,
 };
 
 use crate::features::browser::WebSurface;
@@ -44,6 +59,10 @@ pub struct PanelSlot {
     /// The block's side this frame (at 100 %) and the page it shows; `None`
     /// while the room is still measured or too small.
     pub shown: Option<(f32, Entity<WebSurface>)>,
+    /// The scene's still, drawn in the page's place while it is covered.
+    pub still: Option<Arc<RenderImage>>,
+    /// Something covers the window this frame (the page steps aside).
+    pub concealed: bool,
 }
 
 impl PartialEq for PanelSlot {
@@ -58,17 +77,90 @@ impl PartialEq for PanelSlot {
                 }
                 _ => false,
             }
+            && match (&self.still, &other.still) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && self.concealed == other.concealed
     }
+}
+
+/// The debug selector of the scene's still, where it draws.
+pub const STILL_SELECTOR: &str = "ciel-scene-still";
+
+/// A PNG of the scene's page as a picture GPUI draws: straight alpha kept
+/// (the scene's background is transparent), in GPUI's BGRA order. `None`
+/// for bytes that aren't a PNG.
+pub fn decode_still(png: &[u8]) -> Option<RenderImage> {
+    let mut pixels = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
+/// The scene's `still`, filling the block, while `page` is covered (by
+/// what covers the window, `concealed`, or as last painted): drawn in the
+/// GPUI tree, so what covers the block draws over it. Nothing while the
+/// page shows, or with no still of this scene yet.
+pub fn still_layer(
+    page: &Entity<WebSurface>,
+    still: Option<&Arc<RenderImage>>,
+    concealed: bool,
+    cx: &App,
+) -> Option<AnyElement> {
+    let still = still?.clone();
+    (concealed || page.read(cx).is_covered()).then(|| {
+        div()
+            .debug_selector(|| STILL_SELECTOR.into())
+            .absolute()
+            .inset_0()
+            .child(img(ImageSource::Render(still)).size_full())
+            .into_any_element()
+    })
 }
 
 struct CielSceneChoice(Placement);
 
 impl Global for CielSceneChoice {}
 
-/// Read the saved choice.
+/// The imported alert sounds' names, as saved.
+#[derive(Clone, Default)]
+struct CielSounds {
+    failed: Option<String>,
+    warning: Option<String>,
+}
+
+impl Global for CielSounds {}
+
+impl CielSounds {
+    fn read(settings: &Path) -> Self {
+        Self {
+            failed: read_sound(settings, ciel::Alert::Failed),
+            warning: read_sound(settings, ciel::Alert::Warning),
+        }
+    }
+
+    fn of(&mut self, alert: ciel::Alert) -> &mut Option<String> {
+        match alert {
+            ciel::Alert::Failed => &mut self.failed,
+            ciel::Alert::Warning => &mut self.warning,
+        }
+    }
+}
+
+/// Read the saved choice and sounds.
 pub fn init(cx: &mut App) {
-    let placement = themes::store_path().map_or(Placement::Off, |path| read(&path));
+    let path = themes::store_path();
+    let placement = path.as_deref().map_or(Placement::Off, read);
     cx.set_global(CielSceneChoice(placement));
+    cx.set_global(
+        path.as_deref()
+            .map_or_else(CielSounds::default, CielSounds::read),
+    );
 }
 
 /// Where the scene shows (Configuration › Appearance › Workspace).
@@ -92,6 +184,148 @@ pub fn set_placement(placement: Placement, cx: &mut App) {
 #[cfg(test)]
 pub fn set_for_test(placement: Placement, cx: &mut App) {
     cx.set_global(CielSceneChoice(placement));
+}
+
+/// The name of `alert`'s imported sound (`None`: silent).
+pub fn sound(alert: ciel::Alert, cx: &App) -> Option<String> {
+    cx.try_global::<CielSounds>()
+        .and_then(|sounds| sounds.clone().of(alert).clone())
+}
+
+/// A sound a test runs with, without writing the user's settings.
+#[cfg(test)]
+pub fn set_sound_for_test(alert: ciel::Alert, name: Option<&str>, cx: &mut App) {
+    let mut sounds = cx.try_global::<CielSounds>().cloned().unwrap_or_default();
+    *sounds.of(alert) = name.map(str::to_string);
+    cx.set_global(sounds);
+}
+
+/// Why a sound wasn't imported.
+#[derive(Debug)]
+pub enum SoundError {
+    /// Not a WAV, MP3 or OGG file.
+    Unsupported,
+    /// Over [`ciel::SOUND_MAX_BYTES`].
+    TooLarge,
+    /// Reading, copying or saving failed.
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for SoundError {
+    fn from(err: std::io::Error) -> Self {
+        SoundError::Io(err)
+    }
+}
+
+/// Copy `source` in as `alert`'s sound and save its name; it plays from
+/// the next alert on.
+pub fn import_sound(alert: ciel::Alert, source: &Path, cx: &mut App) -> Result<String, SoundError> {
+    let settings = themes::store_path()
+        .ok_or_else(|| SoundError::Io(std::io::Error::other("no app data folder")))?;
+    let name = import_into(&settings, alert, source)?;
+    set_sound(alert, Some(name.clone()), cx);
+    Ok(name)
+}
+
+/// Forget `alert`'s sound (it goes silent) and remove its copy.
+pub fn clear_sound(alert: ciel::Alert, cx: &mut App) {
+    set_sound(alert, None, cx);
+    if let Some(settings) = themes::store_path()
+        && let Err(err) = clear_in(&settings, alert)
+    {
+        eprintln!(
+            "gentle-shell-gpui: could not clear the Ciel {} sound: {err}",
+            alert.name()
+        );
+    }
+}
+
+fn set_sound(alert: ciel::Alert, name: Option<String>, cx: &mut App) {
+    let mut sounds = cx.try_global::<CielSounds>().cloned().unwrap_or_default();
+    *sounds.of(alert) = name;
+    cx.set_global(sounds);
+    cx.refresh_windows();
+}
+
+/// The folder the sounds are copied into, next to the settings file at
+/// `settings`.
+fn sounds_dir(settings: &Path) -> PathBuf {
+    settings
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(ciel::SOUNDS_DIR)
+}
+
+/// The sound saved for `alert` in the settings file at `settings`.
+fn read_sound(settings: &Path, alert: ciel::Alert) -> Option<String> {
+    ciel::saved_sound(
+        alert,
+        themes::read_key(settings, alert.sound_key()).as_ref(),
+    )
+}
+
+/// Copy `source` into the sounds folder as `alert`'s file, drop its copy
+/// of another kind, and save its name in the settings file at `settings`.
+fn import_into(settings: &Path, alert: ciel::Alert, source: &Path) -> Result<String, SoundError> {
+    let name = ciel::sound_file_name(alert, source).ok_or(SoundError::Unsupported)?;
+    if std::fs::metadata(source)?.len() > ciel::SOUND_MAX_BYTES {
+        return Err(SoundError::TooLarge);
+    }
+    let dir = sounds_dir(settings);
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join(&name);
+    // Picking the copy itself again: it is there already.
+    let same = std::fs::canonicalize(source).ok() == std::fs::canonicalize(&target).ok()
+        && target.exists();
+    if !same {
+        std::fs::copy(source, &target)?;
+    }
+    remove_copies(&dir, alert, Some(&name));
+    themes::write_key(
+        settings,
+        alert.sound_key(),
+        serde_json::Value::String(name.clone()),
+    )?;
+    Ok(name)
+}
+
+/// Forget `alert`'s sound in the settings file at `settings` and remove
+/// its copies.
+fn clear_in(settings: &Path, alert: ciel::Alert) -> std::io::Result<()> {
+    themes::write_key(settings, alert.sound_key(), serde_json::Value::Null)?;
+    remove_copies(&sounds_dir(settings), alert, None);
+    Ok(())
+}
+
+/// Remove `alert`'s copies in `dir` but `keep`.
+fn remove_copies(dir: &Path, alert: ciel::Alert, keep: Option<&str>) {
+    for extension in ciel::SOUND_EXTENSIONS {
+        let name = format!("{}.{extension}", alert.name());
+        if Some(name.as_str()) != keep {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+}
+
+/// `alert`'s sound as the settings file at `settings` names it: its bytes
+/// and type, or a 404 (none chosen, missing, too large).
+fn sound_response(settings: &Path, alert: ciel::Alert) -> Response<'static> {
+    let Some(name) = read_sound(settings, alert) else {
+        return Response::not_found();
+    };
+    let path = sounds_dir(settings).join(&name);
+    let fits = std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= ciel::SOUND_MAX_BYTES);
+    match (fits, ciel::sound_content_type(&name)) {
+        (true, Some(content_type)) => match std::fs::read(&path) {
+            Ok(bytes) => Response {
+                status: 200,
+                content_type: Some(content_type),
+                body: Cow::Owned(bytes),
+            },
+            Err(_) => Response::not_found(),
+        },
+        _ => Response::not_found(),
+    }
 }
 
 /// The choice saved in the settings file at `path` (off when missing).
@@ -230,8 +464,14 @@ fn file(path: &str) -> Option<&'static [u8]> {
 }
 
 /// The scene origin's answer to a request for `path` (its URL path without
-/// the leading `/`): a 404 for anything that isn't a scene file.
+/// the leading `/`): an imported alert sound, read as it is asked for, or
+/// a scene file; a 404 for anything else.
 pub fn serve(path: &str) -> Response<'static> {
+    if let Some(alert) = ciel::sound_request(path) {
+        return themes::store_path().map_or_else(Response::not_found, |settings| {
+            sound_response(&settings, alert)
+        });
+    }
     ciel::respond(path, file)
 }
 
@@ -246,9 +486,14 @@ pub fn origin_url(path: &str) -> String {
 }
 
 /// The address a `WebSurface::ciel` loads to show `scene` (its mini
-/// variant at 30 fps).
-pub fn scene_url(scene: Scene) -> String {
-    origin_url(&ciel::scene_path(scene))
+/// variant at 30 fps), with `alert` on for its remaining milliseconds and
+/// `sound`'s imported file played once as it loads.
+pub fn scene_url(
+    scene: Scene,
+    alert: Option<(ciel::Alert, u64)>,
+    sound: Option<ciel::Alert>,
+) -> String {
+    origin_url(&ciel::scene_path_with_sound(scene, alert, sound))
 }
 
 #[cfg(test)]
@@ -391,8 +636,142 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_sound_is_copied_saved_served_and_cleared() {
+        use ciel::Alert;
+        let dir = scratch("sound");
+        let settings = dir.join("data").join("settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{"theme":"Nord"}"#).unwrap();
+        let source = dir.join("Boom.WAV");
+        std::fs::write(&source, b"RIFF-wav").unwrap();
+        assert_eq!(
+            read_sound(&settings, Alert::Failed),
+            None,
+            "silent at first"
+        );
+        assert_eq!(sound_response(&settings, Alert::Failed).status, 404);
+
+        let name = import_into(&settings, Alert::Failed, &source).unwrap();
+        assert_eq!(name, "failed.wav");
+        let copy = dir.join("data").join("ciel-sounds").join("failed.wav");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"RIFF-wav");
+        assert!(source.exists(), "the source stays");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved["cielFailedSound"], serde_json::json!("failed.wav"));
+        assert_eq!(saved["theme"], serde_json::json!("Nord"), "other keys stay");
+        assert_eq!(read_sound(&settings, Alert::Failed), Some(name));
+        assert_eq!(read_sound(&settings, Alert::Warning), None, "one kind only");
+
+        let served = sound_response(&settings, Alert::Failed);
+        assert_eq!(served.status, 200);
+        assert_eq!(served.content_type, Some("audio/wav"));
+        assert_eq!(served.body.as_ref(), b"RIFF-wav");
+        assert_eq!(sound_response(&settings, Alert::Warning).status, 404);
+
+        // Another kind of file replaces the copy.
+        let mp3 = dir.join("ding.mp3");
+        std::fs::write(&mp3, b"ID3").unwrap();
+        assert_eq!(
+            import_into(&settings, Alert::Failed, &mp3).unwrap(),
+            "failed.mp3"
+        );
+        assert!(!copy.exists(), "the old copy goes");
+        assert_eq!(
+            sound_response(&settings, Alert::Failed).content_type,
+            Some("audio/mpeg")
+        );
+        // Picking the copy itself keeps it.
+        let kept = dir.join("data").join("ciel-sounds").join("failed.mp3");
+        assert_eq!(
+            import_into(&settings, Alert::Failed, &kept).unwrap(),
+            "failed.mp3"
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"ID3");
+
+        clear_in(&settings, Alert::Failed).unwrap();
+        assert_eq!(read_sound(&settings, Alert::Failed), None);
+        assert!(!kept.exists(), "its copy goes");
+        assert_eq!(sound_response(&settings, Alert::Failed).status, 404);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sound_of_another_kind_or_too_large_is_refused() {
+        use ciel::Alert;
+        let dir = scratch("sound-refused");
+        let settings = dir.join("settings.json");
+        let flac = dir.join("song.flac");
+        std::fs::write(&flac, b"fLaC").unwrap();
+        assert!(matches!(
+            import_into(&settings, Alert::Warning, &flac),
+            Err(SoundError::Unsupported)
+        ));
+        let big = dir.join("big.ogg");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(ciel::SOUND_MAX_BYTES + 1).unwrap();
+        drop(file);
+        assert!(matches!(
+            import_into(&settings, Alert::Warning, &big),
+            Err(SoundError::TooLarge)
+        ));
+        assert!(matches!(
+            import_into(&settings, Alert::Warning, &dir.join("missing.wav")),
+            Err(SoundError::Io(_))
+        ));
+        assert!(!settings.exists(), "nothing saved");
+        assert!(!dir.join("ciel-sounds").exists(), "nothing copied");
+        assert_eq!(read_sound(&settings, Alert::Warning), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A hand-edited setting naming any other file serves nothing.
+    #[test]
+    fn a_saved_name_outside_the_alerts_own_files_serves_nothing() {
+        use ciel::Alert;
+        let dir = scratch("sound-tampered");
+        let settings = dir.join("settings.json");
+        std::fs::write(dir.join("secret.wav"), b"x").unwrap();
+        std::fs::write(&settings, r#"{"cielWarningSound":"../secret.wav"}"#).unwrap();
+        assert_eq!(read_sound(&settings, Alert::Warning), None);
+        assert_eq!(sound_response(&settings, Alert::Warning).status, 404);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_scene_pages_load_the_host_script_and_allow_their_sounds() {
+        let page = serve("idle/index.html");
+        let html = std::str::from_utf8(&page.body).unwrap();
+        assert!(html.contains("media-src 'self'"));
+        assert_eq!(html.matches(ciel::HOST_SCRIPT_TAG).count(), 1);
+        let script = serve(ciel::HOST_SCRIPT_PATH);
+        assert_eq!(script.status, 200);
+        let url = scene_url(Scene::Idle, None, Some(ciel::Alert::Warning));
+        assert!(url.ends_with("/idle/index.html?variant=mini&fps=30#sound=warning"));
+    }
+
+    #[test]
+    fn a_still_keeps_its_transparency_in_gpuis_pixel_order() {
+        let mut picture = image::RgbaImage::new(2, 1);
+        picture.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        picture.put_pixel(1, 0, image::Rgba([200, 100, 50, 0]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(picture)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let still = decode_still(png.get_ref()).expect("a PNG decodes");
+        let size = still.size(0);
+        assert_eq!((size.width.0, size.height.0), (2, 1));
+        assert_eq!(
+            still.as_bytes(0).unwrap(),
+            &[30, 20, 10, 255, 50, 100, 200, 0]
+        );
+        assert!(decode_still(b"not a picture").is_none());
+    }
+
+    #[test]
     fn scene_urls_are_on_the_scene_origin() {
-        let url = scene_url(Scene::Processing);
+        let url = scene_url(Scene::Processing, None, None);
         assert!(url.ends_with("/processing/index.html?variant=mini&fps=30"));
         assert!(url.starts_with(&origin_url("")));
     }
