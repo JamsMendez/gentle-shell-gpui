@@ -28,6 +28,11 @@
 //! Under the scene, outside the page's bounds, a one-line caption names
 //! the companion (`features::ciel::name_caption`); the block's room counts
 //! it ([`block_room`]).
+//!
+//! With `NATIVE_RAPHAEL` on (as it ships now), the block paints the
+//! native Raphael scene (`features::ciel::raphael`) in the page's place,
+//! in the same place and size: no web view, no still, and the alert is
+//! still followed but nothing shows or plays it.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -43,7 +48,8 @@ use gpui_kit::{FocusHandle, RenderImage};
 
 use super::*;
 use crate::features::browser::WebSurface;
-use crate::features::ciel::{Measured, PanelSlot};
+use crate::features::ciel::raphael::RaphaelView;
+use crate::features::ciel::{Measured, PanelSlot, ScenePage};
 
 /// The block's padding across, each side (`px_2`), at 100 %. The task
 /// panel's block has none: it spans the panel edge to edge.
@@ -63,6 +69,9 @@ const STILL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(in super::super) struct CielBlock {
     /// The scene's page and the scene it loads, while the block is drawn.
     surface: Option<(Entity<WebSurface>, Scene)>,
+    /// The native Raphael scene, while the block is drawn with
+    /// `NATIVE_RAPHAEL` on (in place of the page).
+    native: Option<Entity<RaphaelView>>,
     /// The room above the block as last laid out, on the side it was
     /// sought: the workspace list's area (left), the right sidebar's
     /// panel (right) or the task panel's cards (panel).
@@ -202,14 +211,31 @@ impl Workspace {
         self.ciel.side.set(side);
         self.ciel.concealed = concealed;
         let alert = self.follow_ciel_alert(Instant::now());
-        if side.is_none() {
+        let native = crate::features::ciel::native_raphael(cx);
+        if side.is_none() || native {
             self.ciel.focus = None;
             if let Some((surface, _)) = self.ciel.surface.take() {
                 surface.update(cx, |surface, cx| surface.hide(cx));
                 self.ciel.stills = None;
                 self.forget_ciel_still(window);
             }
+        }
+        if (side.is_none() || !native)
+            && let Some(scene) = self.ciel.native.take()
+        {
+            scene.update(cx, |scene, _| scene.release(window));
+        }
+        if side.is_none() {
             self.lend_ciel_slot(target.filter(|_| listed), cx);
+            return;
+        }
+        if native {
+            // GPUI content: nothing to step aside from, no still, and no
+            // alert overlay or sound (the page played them).
+            if self.ciel.native.is_none() {
+                self.ciel.native = Some(cx.new(|_| RaphaelView::new()));
+            }
+            self.lend_ciel_slot(target, cx);
             return;
         }
         // A menu draws over the sidebars, and the page would cover it. (A
@@ -423,11 +449,7 @@ impl Workspace {
     /// the page, once the block has a side), and take it back from any
     /// other session: only the active tab's focused agent draws it.
     fn lend_ciel_slot(&mut self, session: Option<Entity<SessionView>>, cx: &mut Context<Self>) {
-        let shown = self
-            .ciel
-            .side
-            .get()
-            .zip(self.ciel.surface.as_ref().map(|(page, _)| page.clone()));
+        let shown = self.ciel.side.get().zip(self.ciel_scene_page());
         if shown.is_none() {
             self.ciel.block.set(None);
         }
@@ -539,7 +561,12 @@ impl Workspace {
             .map(|(surface, _)| surface.clone());
         let concealed = self.ciel.concealed;
         let still = surface.as_ref().and_then(|page| {
-            crate::features::ciel::still_layer(page, self.ciel.still.as_ref(), concealed, cx)
+            crate::features::ciel::still_layer(
+                &ScenePage::Web(page.clone()),
+                self.ciel.still.as_ref(),
+                concealed,
+                cx,
+            )
         });
         let cards = self.floating_card_geometry(cx);
         let cover = surface.clone();
@@ -586,7 +613,8 @@ impl Workspace {
                         )
                         // Under what covers the page, in its place.
                         .children(still)
-                        .children(surface),
+                        .children(surface)
+                        .children(self.ciel.native.clone()),
                 )
                 .child(crate::features::ciel::name_caption(cx))
                 .into_any_element(),
@@ -617,9 +645,25 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// What the block shows, if anything: the native scene or the page.
+    fn ciel_scene_page(&self) -> Option<ScenePage> {
+        self.ciel.native.clone().map(ScenePage::Native).or_else(|| {
+            self.ciel
+                .surface
+                .as_ref()
+                .map(|(page, _)| ScenePage::Web(page.clone()))
+        })
+    }
+
     #[cfg(test)]
     pub(in super::super) fn ciel_page(&self) -> Option<(Entity<WebSurface>, Scene)> {
         self.ciel.surface.clone()
+    }
+
+    /// The native Raphael scene the block paints, if any.
+    #[cfg(test)]
+    pub(in super::super) fn ciel_native(&self) -> Option<Entity<RaphaelView>> {
+        self.ciel.native.clone()
     }
 
     /// A still of the scene showing, as if it was just taken.
@@ -785,6 +829,7 @@ mod tests {
         let space = Space::new("A".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, |ws, window, cx| {
             crate::features::ciel::set_for_test(Placement::Left, cx);
+            crate::features::ciel::set_native_raphael_for_test(false, cx);
             let pane = file_tab(ws, "a.txt", window, cx);
             ws.set_ciel_room(room(800.), cx);
 
@@ -837,11 +882,22 @@ mod tests {
     }
 
     /// A tall window with the expanded workspaces sidebar and the right
-    /// panel (a file tree) both shown, the scene placed at `placement`.
+    /// panel (a file tree) both shown, the scene placed at `placement`, as
+    /// a web page (`NATIVE_RAPHAEL` off).
     fn drawn(
         cx: &mut TestAppContext,
         folder: &Folder,
         placement: Placement,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        drawn_as(cx, folder, placement, false)
+    }
+
+    /// [`drawn`], the scene `native` or a web page.
+    fn drawn_as(
+        cx: &mut TestAppContext,
+        folder: &Folder,
+        placement: Placement,
+        native: bool,
     ) -> (Entity<Workspace>, VisualTestContext) {
         let space = Space::new("A".into(), folder.0.clone());
         let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
@@ -849,6 +905,7 @@ mod tests {
         let root = folder.0.clone();
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);
+            crate::features::ciel::set_native_raphael_for_test(native, cx);
             crate::features::ciel::set_for_test(placement, cx);
             crate::features::files::init(cx);
             let tree = cx.new(|cx| crate::features::files::FileTreeView::new(root, window, cx));
@@ -976,7 +1033,8 @@ mod tests {
     }
 
     /// A window `width` wide with an agent tab whose task list shows as
-    /// the Panel, the scene placed at `placement`.
+    /// the Panel, the scene placed at `placement`, as a web page
+    /// (`NATIVE_RAPHAEL` off).
     fn drawn_agent(
         cx: &mut TestAppContext,
         folder: &Folder,
@@ -987,11 +1045,27 @@ mod tests {
         VisualTestContext,
         Entity<crate::features::session::SessionView>,
     ) {
+        drawn_agent_as(cx, folder, placement, width, false)
+    }
+
+    /// [`drawn_agent`], the scene `native` or a web page.
+    fn drawn_agent_as(
+        cx: &mut TestAppContext,
+        folder: &Folder,
+        placement: Placement,
+        width: f32,
+        native: bool,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        Entity<crate::features::session::SessionView>,
+    ) {
         let space = Space::new("A".into(), folder.0.clone());
         let (workspace, mut cx) = drawn_workspace(cx, space, width, 1.);
         cx.simulate_resize(size(px(width), px(900.)));
         cx.update(|_, cx| {
             cx.set_reduce_motion(true);
+            crate::features::ciel::set_native_raphael_for_test(native, cx);
             cx.set_global(crate::features::session::InertTestBackend(
                 Default::default(),
             ));
@@ -1235,6 +1309,7 @@ mod tests {
         let space = Space::new("A".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, |ws, window, cx| {
             crate::features::ciel::set_for_test(Placement::Left, cx);
+            crate::features::ciel::set_native_raphael_for_test(false, cx);
             let pane = file_tab(ws, "a.txt", window, cx);
             ws.set_ciel_room(room(800.), cx);
             ws.sync_ciel(true, false, window, cx);
@@ -1341,6 +1416,7 @@ mod tests {
         let space = Space::new("A".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, |ws, window, cx| {
             crate::features::ciel::set_for_test(Placement::Left, cx);
+            crate::features::ciel::set_native_raphael_for_test(false, cx);
             file_tab(ws, "a.txt", window, cx);
             ws.set_ciel_room(room(300.), cx);
             ws.sync_ciel(true, false, window, cx);
@@ -1349,6 +1425,118 @@ mod tests {
             ws.set_ciel_room(room(800.), cx);
             ws.sync_ciel(true, false, window, cx);
             assert!(ws.ciel_page().is_some(), "a taller window shows it again");
+        });
+    }
+
+    const RAPHAEL: &str = crate::features::ciel::raphael::SELECTOR;
+
+    /// The native scene paints inside `block`, with no page and no still.
+    fn assert_native_in(
+        block: &'static str,
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) {
+        let bounds = cx.debug_bounds(block).expect("the block");
+        let scene = cx.debug_bounds(RAPHAEL).expect("the native scene");
+        assert!(within(scene, bounds), "{scene:?} inside {bounds:?}");
+        assert!(cx.debug_bounds(STILL).is_none(), "no still");
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.ciel_page().is_none(), "no web view");
+            assert!(ws.ciel_native().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn the_native_scene_shows_in_each_sidebar_with_no_page_and_no_still(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx) = drawn_as(cx, &folder, Placement::Left, true);
+        assert_native_in(LEFT, &workspace, &mut cx);
+        assert_caption_under(LEFT, "Companion", &mut cx);
+        assert!(cx.debug_bounds(RIGHT).is_none());
+
+        // Covered: GPUI draws over it; it stays, with no still.
+        cover(&mut cx);
+        redraw(&mut cx);
+        assert_native_in(LEFT, &workspace, &mut cx);
+        assert_caption_under(LEFT, "Companion", &mut cx);
+
+        cx.update(|_, cx| crate::features::ciel::set_for_test(Placement::Right, cx));
+        redraw(&mut cx);
+        assert_native_in(RIGHT, &workspace, &mut cx);
+        assert!(cx.debug_bounds(LEFT).is_none());
+
+        // Off: no block, no scene.
+        cx.update(|_, cx| crate::features::ciel::set_for_test(Placement::Off, cx));
+        redraw(&mut cx);
+        assert!(cx.debug_bounds(RAPHAEL).is_none());
+        workspace.read_with(&cx, |ws, _| assert!(ws.ciel_native().is_none()));
+    }
+
+    #[gpui::test]
+    fn the_native_block_keeps_the_web_blocks_place_size_and_caption(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx) = drawn(cx, &folder, Placement::Right);
+        let web_block = cx.debug_bounds(RIGHT).expect("the web block");
+        let web_caption = cx.debug_bounds(CAPTION).expect("its caption");
+        workspace.read_with(&cx, |ws, _| assert!(ws.ciel_native().is_none()));
+
+        cx.update(|_, cx| crate::features::ciel::set_native_raphael_for_test(true, cx));
+        redraw(&mut cx);
+        assert_native_in(RIGHT, &workspace, &mut cx);
+        assert_eq!(cx.debug_bounds(RIGHT), Some(web_block));
+        assert_eq!(cx.debug_bounds(CAPTION), Some(web_caption));
+        assert_eq!(
+            cx.debug_bounds(RAPHAEL),
+            Some(web_block),
+            "it fills the block"
+        );
+    }
+
+    #[gpui::test]
+    fn the_task_panel_paints_the_native_scene(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx, session) =
+            drawn_agent_as(cx, &folder, Placement::Panel, 1280., true);
+        assert_in_the_panel(&mut cx);
+        assert_native_in(PANEL, &workspace, &mut cx);
+        assert_caption_under(PANEL, "Companion", &mut cx);
+        session.read_with(&cx, |session, _| assert!(session.has_ciel_slot()));
+
+        cover(&mut cx);
+        redraw_more(&mut cx);
+        assert_native_in(PANEL, &workspace, &mut cx);
+        assert_caption_under(PANEL, "Companion", &mut cx);
+    }
+
+    #[gpui::test]
+    fn alerts_and_scene_changes_leave_the_native_scene_alone(cx: &mut TestAppContext) {
+        use gentle_core::ciel::Alert;
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            crate::features::ciel::set_for_test(Placement::Left, cx);
+            crate::features::ciel::set_native_raphael_for_test(true, cx);
+            crate::features::ciel::set_sound_for_test(Alert::Failed, Some("failed.wav"), cx);
+            let pane = file_tab(ws, "a.txt", window, cx);
+            ws.set_ciel_room(room(800.), cx);
+            ws.sync_ciel(true, false, window, cx);
+            let scene = ws.ciel_native().expect("the native scene");
+            assert!(ws.ciel_page().is_none());
+
+            // A failure, a decision, another agent state: the same scene,
+            // no page, nothing over it.
+            ws.panes.get_mut(&pane).unwrap().failures = 1;
+            ws.sync_ciel(true, false, window, cx);
+            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
+            ws.sync_ciel(true, true, window, cx);
+            let same = ws.ciel_native().expect("still shown");
+            assert_eq!(same.entity_id(), scene.entity_id());
+            assert!(ws.ciel_page().is_none());
+            assert!(!ws.has_ciel_still());
+
+            // Hidden: it goes.
+            ws.sync_ciel(false, false, window, cx);
+            assert!(ws.ciel_native().is_none());
         });
     }
 }

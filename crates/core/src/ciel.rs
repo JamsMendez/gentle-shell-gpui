@@ -91,6 +91,14 @@ impl Placement {
     }
 }
 
+/// The switch that picks what the Companion block paints: `true`, the
+/// native Raphael scene (mini variant, [`crate::raphael`]) painted by the
+/// app, wherever the block is placed, with no web view, no still and no
+/// alert overlay; `false`, the CielScenes pages ([`Scene`]) in a web view,
+/// as before. A constant while the native scene is tried out: the web
+/// scenes, their assets and their code stay, unused while it is on.
+pub const NATIVE_RAPHAEL: bool = true;
+
 /// The sidebar block's largest side (at 100 % interface size): the mini
 /// scene is a circle as wide as the block's shorter side.
 pub const BLOCK_MAX: f32 = 200.;
@@ -478,6 +486,148 @@ pub fn still_due(clock: StillClock) -> bool {
         None => true,
         Some(ms) => clock.window_active && ms >= STILL_EVERY_MS,
     }
+}
+
+/// Frames per second of the native Raphael scene.
+pub const RAPHAEL_FPS: f64 = 30.;
+
+/// The shortest wait for the next native frame: a tick closer than this
+/// is skipped for the one after, so a late frame doesn't draw twice.
+pub const RAPHAEL_MIN_WAIT_MS: f64 = 8.;
+
+/// Milliseconds from `elapsed_ms` of scene time to the native scene's
+/// next frame: the next tick of [`RAPHAEL_FPS`], so frames keep to the
+/// scene clock however long each took to draw.
+pub fn raphael_frame_wait_ms(elapsed_ms: f64) -> f64 {
+    let tick = 1000. / RAPHAEL_FPS;
+    let elapsed = elapsed_ms.max(0.);
+    let wait = tick - elapsed % tick;
+    if wait < RAPHAEL_MIN_WAIT_MS {
+        wait + tick
+    } else {
+        wait
+    }
+}
+
+/// A run of a native frame's ops painted as one piece, in order: shapes
+/// (circles, polygons and lines) painted together, or one image stamp,
+/// painted on its own so its alpha can apply to the whole image (GPUI
+/// draws images at an element's opacity only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaintRun {
+    Shapes(std::ops::Range<usize>),
+    Stamp(usize),
+}
+
+/// `ops` split into [`PaintRun`]s, in paint order.
+pub fn paint_runs(ops: &[crate::raphael::frame::Op]) -> Vec<PaintRun> {
+    let mut runs = Vec::new();
+    let mut shapes: Option<usize> = None;
+    for (at, op) in ops.iter().enumerate() {
+        if matches!(op, crate::raphael::frame::Op::Stamp { .. }) {
+            if let Some(start) = shapes.take() {
+                runs.push(PaintRun::Shapes(start..at));
+            }
+            runs.push(PaintRun::Stamp(at));
+        } else {
+            shapes.get_or_insert(at);
+        }
+    }
+    if let Some(start) = shapes {
+        runs.push(PaintRun::Shapes(start..ops.len()));
+    }
+    runs
+}
+
+/// The turn about `centre` that carries `reference` onto `now`, vertex for
+/// vertex within `tolerance` pixels, as `(sin, cos)`; `None` when `now` is
+/// anything else (another shape, size or centre). The glyph rings only
+/// turn from frame to frame, so their fill is tessellated once and turned.
+pub fn rigid_turn(
+    reference: &[Vec<crate::raphael::frame::Point>],
+    now: &[Vec<crate::raphael::frame::Point>],
+    centre: crate::raphael::frame::Point,
+    tolerance: f32,
+) -> Option<(f32, f32)> {
+    if reference.len() != now.len() || reference.iter().zip(now).any(|(a, b)| a.len() != b.len()) {
+        return None;
+    }
+    let (cx, cy) = (f64::from(centre.x), f64::from(centre.y));
+    let offset = |q: &crate::raphael::frame::Point| (f64::from(q.x) - cx, f64::from(q.y) - cy);
+    // The turn is read off the first vertex away from the centre, then
+    // every vertex must agree with it.
+    let anchor = reference
+        .iter()
+        .flatten()
+        .zip(now.iter().flatten())
+        .find(|(a, _)| {
+            let (x, y) = offset(a);
+            x.hypot(y) > 1.
+        });
+    let (sin, cos) = match anchor {
+        Some((a, b)) => {
+            let ((ax, ay), (bx, by)) = (offset(a), offset(b));
+            (by.atan2(bx) - ay.atan2(ax)).sin_cos()
+        }
+        None => (0., 1.),
+    };
+    let tolerance = f64::from(tolerance);
+    let fits = reference
+        .iter()
+        .flatten()
+        .zip(now.iter().flatten())
+        .all(|(a, b)| {
+            let ((ax, ay), (bx, by)) = (offset(a), offset(b));
+            (ax * cos - ay * sin - bx).abs() <= tolerance
+                && (ax * sin + ay * cos - by).abs() <= tolerance
+        });
+    fits.then_some((sin as f32, cos as f32))
+}
+
+/// The triangles of a round cap of `radius` at a line's `end`, bulging
+/// along `outward` (away from the line, any length): a half disc fanned
+/// from `end`, wholly beyond the line's butt end, so the two never
+/// overlap. GPUI's stroker draws butt caps only.
+pub fn round_cap(
+    end: crate::raphael::frame::Point,
+    outward: crate::raphael::frame::Point,
+    radius: f32,
+) -> Vec<[crate::raphael::frame::Point; 3]> {
+    use crate::raphael::frame::Point;
+    let length = outward.x.hypot(outward.y);
+    if !(length > 0. && radius > 0.) {
+        return Vec::new();
+    }
+    let (dx, dy) = (outward.x / length, outward.y / length);
+    // Across the line: one side of the half disc to the other.
+    let (nx, ny) = (-dy, dx);
+    let slices = ((radius * 3.).ceil() as usize).clamp(4, 16);
+    let at = |i: usize| {
+        let angle = std::f32::consts::PI * i as f32 / slices as f32;
+        let (s, c) = angle.sin_cos();
+        Point {
+            x: end.x + radius * (nx * c + dx * s),
+            y: end.y + radius * (ny * c + dy * s),
+        }
+    };
+    (0..slices).map(|i| [end, at(i), at(i + 1)]).collect()
+}
+
+/// A line's alpha as one of 256 steps (what an 8-bit target shows): lines
+/// of a batch with the same step are stroked as one path.
+pub fn alpha_step(alpha: f32) -> u8 {
+    (alpha.clamp(0., 1.) * 255.).round() as u8
+}
+
+/// The nebula image to bake now, off the UI thread: the one the frame
+/// wants, unless it is the one `ready` (drawn meanwhile, however old) or
+/// another bake is on its way (one at a time; the next frame asks again).
+pub fn nebula_to_bake(
+    wanted: crate::raphael::frame::ImageId,
+    ready: Option<crate::raphael::frame::ImageId>,
+    baking: Option<crate::raphael::frame::ImageId>,
+) -> Option<crate::raphael::frame::ImageId> {
+    (ready != Some(wanted) && baking.is_none()).then_some(wanted)
 }
 
 /// The Content-Type of a servable file, by extension.
@@ -1406,5 +1556,176 @@ mod tests {
         assert_eq!(companion_caption(Some("Aria"), "Companion"), "Aria");
         assert_eq!(companion_caption(None, "Companion"), "Companion");
         assert_eq!(companion_caption(None, "Compañero"), "Compañero");
+    }
+
+    #[test]
+    fn the_companion_ships_with_the_native_raphael_scene() {
+        const { assert!(NATIVE_RAPHAEL) };
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    #[test]
+    fn native_frames_keep_to_the_thirty_fps_clock() {
+        let tick = 1000. / 30.;
+        close(raphael_frame_wait_ms(0.), tick);
+        close(raphael_frame_wait_ms(10.), tick - 10.);
+        close(raphael_frame_wait_ms(tick * 5. + 1.), tick - 1.);
+        // Too close to the next tick: the one after.
+        close(raphael_frame_wait_ms(30.), 2. * tick - 30.);
+        close(raphael_frame_wait_ms(-5.), tick);
+    }
+
+    use crate::raphael::frame::{Circle, ImageId, Op, Point, Rgb};
+
+    fn p(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+
+    #[test]
+    fn stamps_paint_on_their_own_between_runs_of_shapes() {
+        let shapes = |n| Op::Circles {
+            color: Rgb::new(n, n, n),
+            circles: vec![Circle {
+                centre: p(1., 1.),
+                radius: 1.,
+                alpha: 1.,
+            }],
+        };
+        let stamp = Op::Stamp {
+            image: ImageId::MiniSceneBase,
+            centre: p(0., 0.),
+            half_size: 1.,
+            alpha: 0.5,
+        };
+        let ops = [
+            stamp.clone(),
+            stamp.clone(),
+            shapes(1),
+            shapes(2),
+            stamp.clone(),
+            shapes(3),
+        ];
+        assert_eq!(
+            paint_runs(&ops),
+            [
+                PaintRun::Stamp(0),
+                PaintRun::Stamp(1),
+                PaintRun::Shapes(2..4),
+                PaintRun::Stamp(4),
+                PaintRun::Shapes(5..6),
+            ]
+        );
+        assert!(paint_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_turned_ring_is_recognised_and_anything_else_is_not() {
+        let centre = p(100., 100.);
+        let reference = vec![
+            vec![p(100., 100.), p(150., 100.), p(150., 120.)],
+            vec![p(60., 100.), p(70., 90.), p(80., 100.)],
+        ];
+        let turn = |points: &[Vec<Point>], angle: f32| -> Vec<Vec<Point>> {
+            let (s, c) = angle.sin_cos();
+            points
+                .iter()
+                .map(|polygon| {
+                    polygon
+                        .iter()
+                        .map(|q| {
+                            let (dx, dy) = (q.x - centre.x, q.y - centre.y);
+                            p(centre.x + dx * c - dy * s, centre.y + dx * s + dy * c)
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let (s, c) = rigid_turn(&reference, &turn(&reference, 0.3), centre, 0.01).unwrap();
+        assert!((s - 0.3f32.sin()).abs() < 1e-5 && (c - 0.3f32.cos()).abs() < 1e-5);
+        assert_eq!(
+            rigid_turn(&reference, &reference, centre, 0.01),
+            Some((0., 1.))
+        );
+        // Moved, reshaped, or other polygons: no turn.
+        let mut nudged = turn(&reference, 0.3);
+        nudged[1][2].x += 0.5;
+        assert_eq!(rigid_turn(&reference, &nudged, centre, 0.01), None);
+        assert_eq!(rigid_turn(&reference, &reference[..1], centre, 0.01), None);
+        let mut fewer = reference.clone();
+        fewer[1].pop();
+        assert_eq!(rigid_turn(&reference, &fewer, centre, 0.01), None);
+        // Turned about another centre.
+        let turned = turn(&reference, 0.3);
+        assert_eq!(rigid_turn(&reference, &turned, p(90., 100.), 0.01), None);
+        let scaled: Vec<Vec<Point>> = reference
+            .iter()
+            .map(|polygon| {
+                polygon
+                    .iter()
+                    .map(|q| p(100. + (q.x - 100.) * 1.1, 100. + (q.y - 100.) * 1.1))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(rigid_turn(&reference, &scaled, centre, 0.01), None);
+        assert_eq!(rigid_turn(&[], &[], centre, 0.01), Some((0., 1.)));
+    }
+
+    #[test]
+    fn a_round_cap_is_a_half_disc_beyond_the_end() {
+        let end = p(10., 10.);
+        let cap = round_cap(end, p(3., 0.), 2.);
+        assert!(cap.len() >= 4, "{}", cap.len());
+        let mut area = 0.;
+        for [a, b, c] in &cap {
+            assert_eq!(*a, end, "fanned from the end");
+            for q in [b, c] {
+                let r = f64::from(q.x - end.x).hypot(f64::from(q.y - end.y));
+                close(r.round(), 2.);
+                assert!(q.x >= end.x - 1e-5, "beyond the butt end: {q:?}");
+            }
+            area += 0.5 * f64::from((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs();
+        }
+        let half_disc = std::f64::consts::PI * 2.;
+        assert!(
+            area > 0.9 * half_disc && area <= half_disc,
+            "{area} of {half_disc}"
+        );
+        // Both sides of the end are reached.
+        let ys: Vec<f32> = cap.iter().flat_map(|t| [t[1].y, t[2].y]).collect();
+        assert!(ys.iter().any(|y| (y - 12.).abs() < 1e-4));
+        assert!(ys.iter().any(|y| (y - 8.).abs() < 1e-4));
+        assert!(round_cap(end, p(0., 0.), 2.).is_empty(), "no direction");
+        assert!(round_cap(end, p(1., 0.), 0.).is_empty(), "no width");
+    }
+
+    #[test]
+    fn line_alphas_group_by_eight_bit_step() {
+        assert_eq!(alpha_step(0.), 0);
+        assert_eq!(alpha_step(1.), 255);
+        assert_eq!(alpha_step(0.5), 128);
+        assert_eq!(alpha_step(0.501), alpha_step(0.5));
+        assert_eq!(alpha_step(-1.), 0);
+        assert_eq!(alpha_step(2.), 255);
+    }
+
+    #[test]
+    fn the_nebula_bakes_one_at_a_time_and_never_again_once_ready() {
+        let step = |step| ImageId::MiniNebula { step, side_px: 108 };
+        assert_eq!(nebula_to_bake(step(1), None, None), Some(step(1)));
+        assert_eq!(nebula_to_bake(step(1), Some(step(1)), None), None);
+        assert_eq!(nebula_to_bake(step(2), Some(step(1)), None), Some(step(2)));
+        assert_eq!(
+            nebula_to_bake(step(3), Some(step(1)), Some(step(2))),
+            None,
+            "one on its way"
+        );
+        let wider = ImageId::MiniNebula {
+            step: 2,
+            side_px: 140,
+        };
+        assert_eq!(nebula_to_bake(wider, Some(step(2)), None), Some(wider));
     }
 }

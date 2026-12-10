@@ -23,6 +23,13 @@
 //! ([`still_layer`]), a picture of the page taken while it showed
 //! ([`decode_still`]), so a dialog, a menu or a tooltip draws over the
 //! scene instead of over an empty block.
+//!
+//! While [`ciel::NATIVE_RAPHAEL`] is on (as it ships now), the block
+//! paints the native Raphael scene instead ([`raphael`]): no page, no
+//! still, no alert overlay and so no alert sound. The pages above stay,
+//! unused, for when it is off.
+
+pub mod raphael;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -34,9 +41,9 @@ use std::collections::HashMap;
 
 use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, Global, ImageSource,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, RenderImage,
-    Styled as _, Window, WindowId, canvas, div, img, rems,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, EntityId, Global,
+    ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    RenderImage, Styled as _, Window, WindowId, canvas, div, img, rems,
 };
 
 use crate::features::browser::WebSurface;
@@ -45,6 +52,57 @@ use crate::shared::{language, themes, ui};
 /// Bounds measured during a frame's prepaint, read when it paints or when
 /// the next frame is laid out.
 pub type Measured = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// What the block shows: the scene's page in a web view, or the native
+/// Raphael scene ([`ciel::NATIVE_RAPHAEL`]).
+#[derive(Clone)]
+pub enum ScenePage {
+    Web(Entity<WebSurface>),
+    Native(Entity<raphael::RaphaelView>),
+}
+
+impl ScenePage {
+    pub fn entity_id(&self) -> EntityId {
+        match self {
+            ScenePage::Web(page) => page.entity_id(),
+            ScenePage::Native(scene) => scene.entity_id(),
+        }
+    }
+}
+
+impl IntoElement for ScenePage {
+    type Element = AnyElement;
+
+    fn into_element(self) -> AnyElement {
+        match self {
+            ScenePage::Web(page) => page.into_any_element(),
+            ScenePage::Native(scene) => scene.into_any_element(),
+        }
+    }
+}
+
+/// The block paints the native Raphael scene: [`ciel::NATIVE_RAPHAEL`]
+/// (a test may choose either, [`set_native_raphael_for_test`]).
+pub fn native_raphael(cx: &App) -> bool {
+    #[cfg(test)]
+    if let Some(choice) = cx.try_global::<NativeRaphaelForTest>() {
+        return choice.0;
+    }
+    let _ = cx;
+    ciel::NATIVE_RAPHAEL
+}
+
+#[cfg(test)]
+struct NativeRaphaelForTest(bool);
+
+#[cfg(test)]
+impl Global for NativeRaphaelForTest {}
+
+/// The scene a test runs with: the native Raphael scene or the web pages.
+#[cfg(test)]
+pub fn set_native_raphael_for_test(native: bool, cx: &mut App) {
+    cx.set_global(NativeRaphaelForTest(native));
+}
 
 /// The scene's place at the bottom of a task panel
 /// ([`Placement::Panel`]): what the workspace, which owns the scene's page,
@@ -60,9 +118,9 @@ pub struct PanelSlot {
     /// The composer's column as laid out, its menus and prompts included:
     /// the block steps aside where they reach it.
     pub composer: Measured,
-    /// The block's side this frame (at 100 %) and the page it shows; `None`
+    /// The block's side this frame (at 100 %) and what it shows; `None`
     /// while the room is still measured or too small.
-    pub shown: Option<(f32, Entity<WebSurface>)>,
+    pub shown: Option<(f32, ScenePage)>,
     /// The scene's still, drawn in the page's place while it is covered.
     pub still: Option<Arc<RenderImage>>,
     /// Something covers the window this frame (the page steps aside).
@@ -109,13 +167,17 @@ pub fn decode_still(png: &[u8]) -> Option<RenderImage> {
 /// The scene's `still`, filling the block, while `page` is covered (by
 /// what covers the window, `concealed`, or as last painted): drawn in the
 /// GPUI tree, so what covers the block draws over it. Nothing while the
-/// page shows, or with no still of this scene yet.
+/// page shows, with no still of this scene yet, or for the native scene
+/// (GPUI content, which needs none).
 pub fn still_layer(
-    page: &Entity<WebSurface>,
+    page: &ScenePage,
     still: Option<&Arc<RenderImage>>,
     concealed: bool,
     cx: &App,
 ) -> Option<AnyElement> {
+    let ScenePage::Web(page) = page else {
+        return None;
+    };
     let still = still?.clone();
     (concealed || page.read(cx).is_covered()).then(|| {
         div()
