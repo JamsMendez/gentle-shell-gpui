@@ -18,12 +18,16 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::OnceLock;
 
+use super::rings::mini_scene_basis;
 use crate::scenes::kit::frame::{FrameBuilder, Rgb, ScenePoint};
 use crate::scenes::kit::math::{Mulberry32, clamp01, mix, smoothstep};
 use crate::scenes::kit::raster::Bitmap;
 
 /// The globe's radius over the scene basis.
 pub const EARTH_RADIUS_FRACTION: f64 = 0.2237;
+/// The full scene's Earth centre over the screen height (the mini puts
+/// the Earth at the frame centre; the glow sparks' timing derives from it).
+pub const EARTH_CENTER_Y_FRACTION: f64 = 0.474;
 /// Radians of longitude at `t = 0`.
 pub const EARTH_LONGITUDE: f64 = 0.0;
 /// Degrees per second the surface turns (longitude advances).
@@ -55,11 +59,6 @@ pub const EARTH_FLARE_BLINK_PERIOD_SECONDS: f64 = 3.5;
 pub const EARTH_FLARE_BLINK_MIN_INTENSITY: f64 = 0.0;
 pub const EARTH_EQUIRECT_HEIGHT: usize = 320;
 pub const EARTH_EQUIRECT_WIDTH: usize = EARTH_EQUIRECT_HEIGHT * 2;
-
-/// `config.js` scene fit, private copies for the mini basis (`miniRingBasis`).
-const MINI_RING_RADIUS_FRACTION: f64 = 0.40;
-const DISC_BORDER_OUTER_RADIUS_FRACTION: f64 = 0.792;
-const SCENE_BASIS_MIN_PX: f64 = 10.0;
 
 /// Native only: globe rasters per turn, one texel of the equirectangular
 /// texture each (a step of 0.5625 degrees, 117 ms of spin).
@@ -255,8 +254,7 @@ pub struct EarthLayout {
 
 /// The mini layout: the frame centre, `basis * EARTH_RADIUS_FRACTION`.
 pub fn mini_layout(width: f64, height: f64) -> EarthLayout {
-    let room = width.min(height) * MINI_RING_RADIUS_FRACTION;
-    let basis = SCENE_BASIS_MIN_PX.max(room / DISC_BORDER_OUTER_RADIUS_FRACTION);
+    let basis = mini_scene_basis(width, height);
     EarthLayout {
         centre: (width / 2.0, height / 2.0),
         radius: basis * EARTH_RADIUS_FRACTION,

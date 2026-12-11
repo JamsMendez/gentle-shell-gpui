@@ -17,6 +17,8 @@
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
+use super::earth::{EARTH_CENTER_Y_FRACTION, EARTH_RADIUS_FRACTION};
+use super::rings::mini_scene_basis;
 use crate::scenes::kit::edge_fade::edge_fade;
 use crate::scenes::kit::frame::{FrameBuilder, Rgb};
 use crate::scenes::kit::math::{Mulberry32, clamp01, mix, smoothstep};
@@ -66,15 +68,6 @@ pub const GLOW_SPARK_SCHEDULE_ENTRIES: usize = 512;
 pub const GLOW_SPARK_LIFETIME_JITTER: f64 = 0.4;
 pub const GLOW_SPARK_MAX_LIFETIME_SECONDS: f64 =
     GLOW_SPARK_LIFETIME_SECONDS * (0.8 + GLOW_SPARK_LIFETIME_JITTER);
-
-// --- Copied from config.js / render-loop.js for the layout (owned by the
-// Earth and ring pieces; private here so this file stands alone). ---------
-
-const EARTH_CENTER_Y_FRACTION: f64 = 0.474;
-const EARTH_RADIUS_FRACTION: f64 = 0.2237;
-const MINI_RING_RADIUS_FRACTION: f64 = 0.40;
-const DISC_BORDER_OUTER_RADIUS_FRACTION: f64 = 0.792;
-const SCENE_BASIS_MIN_PX: f64 = 10.0;
 
 // --- Native only ---------------------------------------------------------
 
@@ -400,12 +393,6 @@ pub fn chromatic_glow_color_at(t: f64) -> (Rgb, f64) {
         ),
         from_a + (to_a - from_a) * local,
     )
-}
-
-/// `miniSceneBasis`.
-fn mini_scene_basis(width: f64, height: f64) -> f64 {
-    let room = width.min(height) * MINI_RING_RADIUS_FRACTION;
-    SCENE_BASIS_MIN_PX.max(room / DISC_BORDER_OUTER_RADIUS_FRACTION)
 }
 
 /// `x.toFixed(3)` read back as a number.
