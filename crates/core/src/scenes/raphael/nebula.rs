@@ -18,7 +18,7 @@ use std::f64::consts::PI;
 
 use super::frame::{FrameBuilder, ImageId, Rgb};
 use super::hexadecagon::core_radius;
-use super::raster::Bitmap;
+use crate::scenes::kit::raster::Bitmap;
 
 /// Whole turns of the flow per loop.
 pub const NEBULA_SPEED: f64 = 16.0;
@@ -311,7 +311,7 @@ pub fn draw_mini_nebula(builder: &mut FrameBuilder, ms: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raphael::frame::{ImageId, Op, Point};
+    use crate::scenes::raphael::frame::{ImageId, Op, Point};
 
     fn close(a: f32, b: f64) {
         assert!((f64::from(a) - b).abs() < 1e-6, "{a} != {b}");
@@ -419,7 +419,8 @@ mod tests {
         assert_eq!(mini_nebula_side_px(240.0), 108);
         assert_eq!(mini_nebula_side_px(1.0), 1);
         for (width, height, half_size) in [(240.0, 240.0, 120.0), (320.0, 200.0, 100.0)] {
-            let mut builder = FrameBuilder::new(width, height);
+            let mut builder =
+                FrameBuilder::new(width, height, crate::scenes::raphael::MINI_SCENE_ZOOM);
             draw_mini_nebula(&mut builder, 12345.0);
             let ops = builder.finish().ops;
             assert_eq!(
@@ -438,7 +439,7 @@ mod tests {
                 }]
             );
         }
-        let mut builder = FrameBuilder::new(0.0, 0.0);
+        let mut builder = FrameBuilder::new(0.0, 0.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_mini_nebula(&mut builder, 0.0);
         assert!(builder.finish().ops.is_empty());
     }

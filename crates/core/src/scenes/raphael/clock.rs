@@ -3,7 +3,7 @@
 //! which runs on raw milliseconds.
 
 use super::TAU;
-use super::math::pingpong01;
+use crate::scenes::kit::math::pingpong01;
 
 /// Seconds the animation runs forward before it plays back (ping-pong).
 pub const ONE_WAY_DURATION: f64 = 60.0 * 5.0;

@@ -16,19 +16,19 @@
 //! nothing or to a sliver under [`GLYPH_RING_MIN_PUNCH_WIDTH_PX`], so the
 //! gold glyphs are all border, as they look in the JS.
 
-use super::edge_fade::MINI_EDGE_FADE_OUTER;
 use super::frame::{
     FrameBuilder, ImageId, Rgb, ScenePoint, WALLPAPER_DISC_GLOW_RADIUS, WALLPAPER_DISC_GLOW_STEP,
 };
 use super::hexadecagon::{core_radius, wallpaper_core_radius};
-use super::script_glyphs::{
+use super::{GLYPH_RING_BLUE_OUTER_FACTOR, MINI_RING_RADIUS_FRACTION, MINI_SCENE_ZOOM, TAU};
+use crate::scenes::kit::edge_fade::MINI_EDGE_FADE_OUTER;
+use crate::scenes::kit::script_glyphs::{
     self, POLYGON_AREA_EPSILON, RING_SCRIPT_EDGE_MARGIN_FACTOR, RING_SCRIPT_EXTRA_LETTERS,
     RING_SCRIPT_LETTER_GAP_FRACTION, RING_SCRIPT_NIB_ANGLE, RING_SCRIPT_NIB_FRACTION,
     RING_SCRIPT_NIB_THIN_FRACTION, RING_SCRIPT_WORD_SPACE_FRACTION, RING_SCRIPT_WORD_SPACE_MIN_PX,
     ScriptStroke, make_script_glyph, nib_glyph_polygons, nib_reach, polygon_area,
     script_ring_layout, subtract_convex,
 };
-use super::{GLYPH_RING_BLUE_OUTER_FACTOR, MINI_RING_RADIUS_FRACTION, MINI_SCENE_ZOOM, TAU};
 
 /// Ring (a), clear: from the hexadecagon out to here.
 pub const GLYPH_RING_CLEAR_INNER_FACTOR: f64 = 1.05;
@@ -486,7 +486,7 @@ pub fn glyph_ring_delimiter_radii(annuli: &[Annulus; 4]) -> [f64; 5] {
 /// sigma = `blur / 2`) of the five concentric circles of `radii`, each
 /// stroked opaque with `line_width`, tinted `color` at full alpha, then
 /// multiplied by the mini edge fade
-/// [`edge_fade_profile`](super::edge_fade::edge_fade_profile)`(distance /
+/// [`edge_fade_profile`](crate::scenes::kit::edge_fade::edge_fade_profile)`(distance /
 /// fade_outer)`; it is `2 * half_size` pixels square. The stamp carries the
 /// shadow alpha and scales the image by `core radius on screen /
 /// core_radius`. Every mini size puts the edge fade at the same multiple of
@@ -597,8 +597,8 @@ mod tests {
     use super::super::MINI_SCENE_ZOOM;
     use super::super::frame::{ImageId, Op, Point};
     use super::super::hexadecagon::{core_radius, wallpaper_core_radius};
-    use super::super::script_glyphs::{POLYGON_AREA_EPSILON, polygon_area};
     use super::*;
+    use crate::scenes::kit::script_glyphs::{POLYGON_AREA_EPSILON, polygon_area};
 
     /// `animationProgress(12345.678)`.
     const PROGRESS: f64 = 0.41152259999999996;
@@ -934,7 +934,11 @@ mod tests {
             ),
         ] {
             let rings = GlyphRings::new(f64::min(width, height));
-            let mut builder = FrameBuilder::new(width as f32, height as f32);
+            let mut builder = FrameBuilder::new(
+                width as f32,
+                height as f32,
+                crate::scenes::raphael::MINI_SCENE_ZOOM,
+            );
             draw_glyph_rings(&mut builder, &rings, PROGRESS);
             let ops = builder.finish().ops;
             let batches = polygon_ops(&ops);
@@ -957,7 +961,7 @@ mod tests {
     #[test]
     fn delimiters_are_five_glowing_gold_circles() {
         let rings = GlyphRings::new(240.0);
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_glyph_rings(&mut builder, &rings, PROGRESS);
         let ops = builder.finish().ops;
         let Op::Stamp {
@@ -1039,7 +1043,7 @@ mod tests {
     fn an_empty_frame_has_no_rings() {
         let rings = GlyphRings::new(0.0);
         assert!(rings.gold.glyphs.is_empty() && rings.blue.glyphs.is_empty());
-        let mut builder = FrameBuilder::new(0.0, 0.0);
+        let mut builder = FrameBuilder::new(0.0, 0.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_glyph_rings(&mut builder, &rings, PROGRESS);
         assert!(builder.finish().ops.is_empty());
     }

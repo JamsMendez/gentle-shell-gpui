@@ -531,11 +531,11 @@ pub enum PaintRun {
 }
 
 /// `ops` split into [`PaintRun`]s, in paint order.
-pub fn paint_runs(ops: &[crate::raphael::frame::Op]) -> Vec<PaintRun> {
+pub fn paint_runs(ops: &[crate::scenes::raphael::frame::Op]) -> Vec<PaintRun> {
     let mut runs = Vec::new();
     let mut shapes: Option<usize> = None;
     for (at, op) in ops.iter().enumerate() {
-        if matches!(op, crate::raphael::frame::Op::Stamp { .. }) {
+        if matches!(op, crate::scenes::raphael::frame::Op::Stamp { .. }) {
             if let Some(start) = shapes.take() {
                 runs.push(PaintRun::Shapes(start..at));
             }
@@ -555,16 +555,17 @@ pub fn paint_runs(ops: &[crate::raphael::frame::Op]) -> Vec<PaintRun> {
 /// anything else (another shape, size or centre). The glyph rings only
 /// turn from frame to frame, so their fill is tessellated once and turned.
 pub fn rigid_turn(
-    reference: &[Vec<crate::raphael::frame::Point>],
-    now: &[Vec<crate::raphael::frame::Point>],
-    centre: crate::raphael::frame::Point,
+    reference: &[Vec<crate::scenes::raphael::frame::Point>],
+    now: &[Vec<crate::scenes::raphael::frame::Point>],
+    centre: crate::scenes::raphael::frame::Point,
     tolerance: f32,
 ) -> Option<(f32, f32)> {
     if reference.len() != now.len() || reference.iter().zip(now).any(|(a, b)| a.len() != b.len()) {
         return None;
     }
     let (cx, cy) = (f64::from(centre.x), f64::from(centre.y));
-    let offset = |q: &crate::raphael::frame::Point| (f64::from(q.x) - cx, f64::from(q.y) - cy);
+    let offset =
+        |q: &crate::scenes::raphael::frame::Point| (f64::from(q.x) - cx, f64::from(q.y) - cy);
     // The turn is read off the first vertex away from the centre, then
     // every vertex must agree with it.
     let anchor = reference
@@ -635,9 +636,9 @@ pub enum MaskInk {
 /// shape at any turn. `None` when there is nothing to ink (no polygon of
 /// three points, no line of two).
 pub fn turning_mask(
-    shapes: &[Vec<crate::raphael::frame::Point>],
+    shapes: &[Vec<crate::scenes::raphael::frame::Point>],
     ink: MaskInk,
-    centre: crate::raphael::frame::Point,
+    centre: crate::scenes::raphael::frame::Point,
     rest: (f32, f32),
     scale: f32,
 ) -> Option<TurningMask> {
@@ -692,11 +693,11 @@ pub fn turning_mask(
 /// from `end`, wholly beyond the line's butt end, so the two never
 /// overlap. GPUI's stroker draws butt caps only.
 pub fn round_cap(
-    end: crate::raphael::frame::Point,
-    outward: crate::raphael::frame::Point,
+    end: crate::scenes::raphael::frame::Point,
+    outward: crate::scenes::raphael::frame::Point,
     radius: f32,
-) -> Vec<[crate::raphael::frame::Point; 3]> {
-    use crate::raphael::frame::Point;
+) -> Vec<[crate::scenes::raphael::frame::Point; 3]> {
+    use crate::scenes::raphael::frame::Point;
     let length = outward.x.hypot(outward.y);
     if !(length > 0. && radius > 0.) {
         return Vec::new();
@@ -720,11 +721,11 @@ pub fn round_cap(
 /// ends: what GPUI's stroker makes of it, without building a path. `None`
 /// for a line of no length or width.
 pub fn segment_quad(
-    from: crate::raphael::frame::Point,
-    to: crate::raphael::frame::Point,
+    from: crate::scenes::raphael::frame::Point,
+    to: crate::scenes::raphael::frame::Point,
     width: f32,
-) -> Option<[[crate::raphael::frame::Point; 3]; 2]> {
-    use crate::raphael::frame::Point;
+) -> Option<[[crate::scenes::raphael::frame::Point; 3]; 2]> {
+    use crate::scenes::raphael::frame::Point;
     let (dx, dy) = (to.x - from.x, to.y - from.y);
     let length = dx.hypot(dy);
     if !(length > 0. && width > 0.) {
@@ -751,10 +752,10 @@ pub fn alpha_step(alpha: f32) -> u8 {
 /// wants, unless it is the one `ready` (drawn meanwhile, however old) or
 /// another bake is on its way (one at a time; the next frame asks again).
 pub fn nebula_to_bake(
-    wanted: crate::raphael::frame::ImageId,
-    ready: Option<crate::raphael::frame::ImageId>,
-    baking: Option<crate::raphael::frame::ImageId>,
-) -> Option<crate::raphael::frame::ImageId> {
+    wanted: crate::scenes::raphael::frame::ImageId,
+    ready: Option<crate::scenes::raphael::frame::ImageId>,
+    baking: Option<crate::scenes::raphael::frame::ImageId>,
+) -> Option<crate::scenes::raphael::frame::ImageId> {
     (ready != Some(wanted) && baking.is_none()).then_some(wanted)
 }
 
@@ -1847,7 +1848,7 @@ mod tests {
         assert_eq!(segment_quad(p(0., 0.), p(10., 0.), 0.), None, "no width");
     }
 
-    use crate::raphael::frame::{Circle, ImageId, Op, Point, Rgb};
+    use crate::scenes::raphael::frame::{Circle, ImageId, Op, Point, Rgb};
 
     fn p(x: f32, y: f32) -> Point {
         Point { x, y }

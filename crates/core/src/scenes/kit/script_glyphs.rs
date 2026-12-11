@@ -7,9 +7,9 @@
 //! JS outline-font compositing (opaque nib, `destination-out` punch of the
 //! eroded nib, translucent refill) into plain convex polygons.
 
-use super::TAU;
 use super::frame::ScenePoint;
 use super::math::Mulberry32;
+use std::f64::consts::TAU;
 
 /// Broad nib length over the glyph height (sets the stem width).
 pub const RING_SCRIPT_NIB_FRACTION: f64 = 0.2;

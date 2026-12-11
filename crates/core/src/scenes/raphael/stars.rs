@@ -5,7 +5,7 @@
 use super::TAU;
 use super::clock::Clock;
 use super::frame::{FrameBuilder, Rgb, ScenePoint};
-use super::math::{Mulberry32, fract};
+use crate::scenes::kit::math::{Mulberry32, fract};
 
 /// `rnd = mulberry32(0x4a77cafe)` (`math.js`): the shared stream the stars
 /// consume first.
@@ -137,7 +137,7 @@ pub fn draw_stars(builder: &mut FrameBuilder, stars: &[Star], clock: &Clock) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raphael::clock::Clock;
+    use crate::scenes::raphael::clock::Clock;
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} != {b}");
@@ -220,15 +220,17 @@ mod tests {
     #[test]
     fn glinting_stars_paint_cyan_and_pink_copies() {
         let stars = seeded_stars();
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_stars(&mut builder, &stars, &Clock::at(5000.0));
         let frame = builder.finish();
         let find = |color: Rgb, x: f64| {
             frame.ops.iter().find_map(|op| match op {
-                crate::raphael::frame::Op::Circles { color: c, circles } if *c == color => circles
-                    .iter()
-                    .find(|c| (f64::from(c.centre.x) - x).abs() < 1e-3)
-                    .copied(),
+                crate::scenes::raphael::frame::Op::Circles { color: c, circles } if *c == color => {
+                    circles
+                        .iter()
+                        .find(|c| (f64::from(c.centre.x) - x).abs() < 1e-3)
+                        .copied()
+                }
                 _ => None,
             })
         };

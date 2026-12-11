@@ -19,16 +19,13 @@
 
 pub mod central_core;
 pub mod clock;
-pub mod edge_fade;
 pub mod frame;
 pub mod glyph_rings;
 pub mod hexadecagon;
-pub mod math;
 pub mod nebula;
 pub mod raster;
 pub mod rays;
 pub mod scene_base;
-pub mod script_glyphs;
 pub mod stars;
 #[cfg(test)]
 mod test_compositor;
@@ -120,7 +117,7 @@ impl Scene {
     /// `width x height` logical-pixel frame.
     pub fn frame(&self, ms: f64, width: f32, height: f32) -> Frame {
         let clock = Clock::at(ms);
-        let mut builder = FrameBuilder::new(width, height);
+        let mut builder = FrameBuilder::new(width, height, crate::scenes::raphael::MINI_SCENE_ZOOM);
 
         // Both in final pixels, outside the zoom. The JS draws the base disc
         // last with `destination-over`, which puts it under the scene.

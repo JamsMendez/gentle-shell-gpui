@@ -12,14 +12,16 @@
 //! [`CENTRAL_CORE_GLARE_PIECES`] butt pieces of stepped alpha; a glowing
 //! line's `shadowBlur` becomes [`GLOW_FALLBACK_LAYERS`].
 
-use super::edge_fade::{edge_fade_profile, radial_edge_fade_ratio, radial_edge_fade_step};
 use super::frame::{
     FrameBuilder, ImageId, LineCap, Rgb, SceneLine, ScenePoint, WALLPAPER_DISC_GLOW_RADIUS,
     WALLPAPER_PULSE_GLOW_LEVELS,
 };
-use super::math::{clamp01, mix, normal_cdf};
 use super::rays::FOREGROUND_INCLINED_RAY_COUNT;
 use super::{MINI_SCENE_ZOOM, TAU};
+use crate::scenes::kit::edge_fade::{
+    edge_fade_profile, radial_edge_fade_ratio, radial_edge_fade_step,
+};
+use crate::scenes::kit::math::{clamp01, mix, normal_cdf};
 
 pub const CENTRAL_CORE_PROMINENT_RAY_COUNT: usize = 9;
 pub const CENTRAL_CORE_MINOR_RAY_COUNT: usize = 9;
@@ -605,9 +607,9 @@ pub fn draw_central_core(builder: &mut FrameBuilder, phase: f64, pulse: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raphael::MINI_SCENE_ZOOM;
-    use crate::raphael::frame::{Op, Point, Segment};
-    use crate::raphael::test_compositor::Compositor;
+    use crate::scenes::raphael::MINI_SCENE_ZOOM;
+    use crate::scenes::raphael::frame::{Op, Point, Segment};
+    use crate::scenes::raphael::test_compositor::Compositor;
 
     const PHASE: f64 = 2.5856727538923416;
     const PULSE: f64 = 0.9573316036278081;
@@ -649,7 +651,7 @@ mod tests {
     }
 
     fn core_ops(width: f32, height: f32, phase: f64, pulse: f64) -> Vec<Op> {
-        let mut builder = FrameBuilder::new(width, height);
+        let mut builder = FrameBuilder::new(width, height, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_central_core(&mut builder, phase, pulse);
         builder.finish().ops
     }
@@ -826,7 +828,8 @@ mod tests {
                 CENTRAL_CORE_MINOR_RAY_GLOW_BLUR,
             ),
         ] {
-            let mut builder = FrameBuilder::new(400.0, 400.0);
+            let mut builder =
+                FrameBuilder::new(400.0, 400.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
             let line = ((170.0, 200.0), (230.0, 200.0));
             draw_glow_segments(&mut builder, &[line], width, alpha, blur);
             let ops = builder.finish().ops;

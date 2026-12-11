@@ -187,7 +187,7 @@ pub fn draw_golden_hexadecagon(builder: &mut FrameBuilder, progress: f64, pulse:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raphael::frame::Op;
+    use crate::scenes::raphael::frame::Op;
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} != {b}");
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn pulsing_ring_matches_draw_golden_hexadecagon() {
         // ms = 12345.678 at 240 x 240: progress 0.4115226, pulse 0.95733.
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_golden_hexadecagon(&mut builder, 0.41152259999999996, 0.9573316036278081);
         let ops = builder.finish().ops;
         let polylines: Vec<_> = ops
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn the_glow_cross_fades_the_two_nearest_pulse_levels() {
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_golden_hexadecagon(&mut builder, 0.4, 0.9573316036278081);
         let stamps: Vec<_> = builder
             .finish()
@@ -279,7 +279,7 @@ mod tests {
     fn the_quiet_glow_has_the_js_layer_size() {
         // Between pulses the JS mini stamps a 192 px layer (half 71.074 scene
         // units = 96 px) for blur 26 around the 240 px window's ring.
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_golden_hexadecagon(&mut builder, 0.4, 0.0);
         let stamps: Vec<_> = builder
             .finish()

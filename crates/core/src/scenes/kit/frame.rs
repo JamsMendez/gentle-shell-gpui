@@ -1,17 +1,15 @@
-//! The renderer-agnostic display list one Raphael frame paints, and the
-//! builder the scene layers draw into.
+//! The renderer-agnostic display list one Companion scene frame paints,
+//! and the builder the scene layers draw into. `I` is the scene's baked
+//! image id ([`Op::Stamp`]).
 //!
 //! Coordinates are final logical pixels of a `width x height` frame: the
-//! JS `MINI_SCENE_ZOOM` transform about the centre is already applied to
-//! positions, radii and stroke widths, and the mini edge fade
-//! ([`edge_fade`](super::edge_fade)) is already multiplied into every alpha.
-//! Colours are 8-bit RGB plus an `f32` alpha. JS `screen` / `lighter`
-//! compositing becomes plain alpha-over (see the feature's design table),
-//! except where layers are added at the CPU into one image
-//! ([`ImageId::CoreLight`]).
+//! scene's zoom about the centre is already applied to positions, radii and
+//! stroke widths, and the mini edge fade ([`edge_fade`](super::edge_fade))
+//! is already multiplied into every alpha. Colours are 8-bit RGB plus an
+//! `f32` alpha. JS `screen` / `lighter` compositing becomes plain
+//! alpha-over (see the feature's design table), except where a scene adds
+//! layers at the CPU into one image.
 
-use super::MINI_SCENE_ZOOM;
-use super::central_core::RadialImage;
 use super::edge_fade::{edge_fade, fade_line};
 
 /// An 8-bit sRGB colour (the JS `rgba(r,g,b,…)` triplet).
@@ -62,53 +60,9 @@ pub enum LineCap {
     Round,
 }
 
-/// `WALLPAPER_PULSE_GLOW_LEVELS` (`sprites.js`): a pulsing glow is baked
-/// at `level / LEVELS` for `level` in `0..=LEVELS` and the two nearest
-/// levels are cross-faded.
-pub const WALLPAPER_PULSE_GLOW_LEVELS: u8 = 8;
-/// `WALLPAPER_DISC_GLOW_STEP` (`sprites.js`): glows are baked per 3% step
-/// of `shadowBlur / shape radius`, so one bake serves every size.
-pub const WALLPAPER_DISC_GLOW_STEP: f64 = 1.03;
-/// `WALLPAPER_DISC_GLOW_RADIUS` (`sprites.js`): the shape radius glows are
-/// baked at, in bake pixels.
-pub const WALLPAPER_DISC_GLOW_RADIUS: f64 = 64.0;
-
-/// A baked image a [`Op::Stamp`] draws. Every id is size independent: the
-/// stamp's `half_size` scales it. [`raster::bake`](super::raster::bake)
-/// rasterizes each one as its variant's spec function documents.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ImageId {
-    /// A radial-gradient disc of unit radius; pixels follow
-    /// [`RadialImage::alpha_at`] tinted with
-    /// [`RadialGradient::color`](super::central_core::RadialGradient::color).
-    Radial(RadialImage),
-    /// The hexadecagon's glow (its core stroke's `shadowBlur`, without the
-    /// stroke) at pulse `level / WALLPAPER_PULSE_GLOW_LEVELS`; geometry from
-    /// [`hexadecagon_glow_bake`](super::hexadecagon::hexadecagon_glow_bake).
-    HexadecagonGlow { level: u8, blur_step: i16 },
-    /// The central core's added light (inner bloom, hot halo, hot disc and
-    /// its `shadowBlur`, summed as the JS `lighter` does) at pulse
-    /// `level / WALLPAPER_PULSE_GLOW_LEVELS`; geometry from
-    /// [`core_light_bake`](super::central_core::core_light_bake). Per size,
-    /// at most 27 ids: nine levels times three size steps.
-    CoreLight { level: u8, size_step: i16 },
-    /// The five glyph-ring delimiters' glow (their `shadowBlur`, without the
-    /// circles), with the edge fade folded in; geometry from
-    /// [`glyph_ring_delimiter_glow_bake`](super::glyph_rings::glyph_ring_delimiter_glow_bake).
-    GlyphRingDelimiterGlow { blur_step: i16, width_step: i16 },
-    /// The mini's base disc of unit radius (its soft edge's outer radius),
-    /// with the edge fade folded in; pixels from
-    /// [`mini_scene_base_alpha`](super::scene_base::mini_scene_base_alpha).
-    MiniSceneBase,
-    /// Frame `step` of the gold mini nebula, `side_px` pixels square:
-    /// [`nebula::render`](super::nebula::render) at
-    /// [`step_ms`](super::nebula::step_ms)`(step)`.
-    MiniNebula { step: u16, side_px: u16 },
-}
-
 /// One draw call of the display list.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Op {
+pub enum Op<I> {
     /// Filled circles, one colour, alpha per circle.
     Circles { color: Rgb, circles: Vec<Circle> },
     /// Filled polygons, one colour and alpha for the whole batch. Every
@@ -137,7 +91,7 @@ pub enum Op {
     /// An axis-aligned baked image centred at `centre`, `2 * half_size`
     /// pixels wide and tall.
     Stamp {
-        image: ImageId,
+        image: I,
         centre: Point,
         half_size: f32,
         alpha: f32,
@@ -146,10 +100,10 @@ pub enum Op {
 
 /// One frame's display list, in paint order.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Frame {
+pub struct Frame<I> {
     pub width: f32,
     pub height: f32,
-    pub ops: Vec<Op>,
+    pub ops: Vec<Op<I>>,
 }
 
 /// A point in scene units: the JS coordinates inside the zoom transform.
@@ -164,23 +118,24 @@ pub struct SceneLine {
 }
 
 /// Collects a frame's ops. Every method takes JS scene coordinates (inside
-/// the `MINI_SCENE_ZOOM` transform about the centre, as the JS draws them),
+/// the scene's zoom about the centre, as the JS draws them),
 /// applies the zoom and the edge fade, and drops what the fade hides.
 #[derive(Debug)]
-pub struct FrameBuilder {
+pub struct FrameBuilder<I> {
     width: f64,
     height: f64,
     zoom: f64,
-    ops: Vec<Op>,
+    ops: Vec<Op<I>>,
 }
 
-impl FrameBuilder {
-    /// A builder for a `width x height` mini frame (zoom `MINI_SCENE_ZOOM`).
-    pub fn new(width: f32, height: f32) -> Self {
+impl<I> FrameBuilder<I> {
+    /// A builder for a `width x height` mini frame, magnified by `zoom`
+    /// about its centre.
+    pub fn new(width: f32, height: f32, zoom: f64) -> Self {
         Self {
             width: f64::from(width.max(0.0)),
             height: f64::from(height.max(0.0)),
-            zoom: MINI_SCENE_ZOOM,
+            zoom,
             ops: Vec::new(),
         }
     }
@@ -357,7 +312,7 @@ impl FrameBuilder {
     /// A baked image at scene `centre`. `half_size` is in final pixels (glow
     /// images include an unzoomed `shadowBlur`); `alpha` takes the fade at
     /// the centre.
-    pub fn stamp(&mut self, image: ImageId, centre: ScenePoint, half_size: f64, alpha: f64) {
+    pub fn stamp(&mut self, image: I, centre: ScenePoint, half_size: f64, alpha: f64) {
         let screen = self.to_screen(centre);
         let alpha = alpha * self.fade_at(screen);
         if alpha <= 0.0 || half_size <= 0.0 {
@@ -374,7 +329,7 @@ impl FrameBuilder {
     /// A baked image at `centre` in final pixels, outside the zoom and the
     /// edge fade (the JS draws it outside the zoom transform; the image
     /// folds in whatever fade applies to it).
-    pub fn stamp_screen(&mut self, image: ImageId, centre: ScenePoint, half_size: f64, alpha: f64) {
+    pub fn stamp_screen(&mut self, image: I, centre: ScenePoint, half_size: f64, alpha: f64) {
         if alpha <= 0.0 || half_size <= 0.0 {
             return;
         }
@@ -386,7 +341,7 @@ impl FrameBuilder {
         });
     }
 
-    pub fn finish(self) -> Frame {
+    pub fn finish(self) -> Frame<I> {
         Frame {
             width: self.width as f32,
             height: self.height as f32,
@@ -408,13 +363,21 @@ mod tests {
 
     const ZOOM: f64 = 1.3507;
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum TestImage {
+        Glow,
+        Disc,
+    }
+
+    type FrameBuilder = super::FrameBuilder<TestImage>;
+
     fn close(a: f32, b: f64) {
         assert!((f64::from(a) - b).abs() < 1e-4, "{a} != {b}");
     }
 
     #[test]
     fn circles_are_zoomed_about_the_centre_and_faded() {
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, ZOOM);
         let faded_x = 120.0 + 104.7 / ZOOM;
         builder.circles(
             Rgb::new(1, 2, 3),
@@ -442,7 +405,7 @@ mod tests {
 
     #[test]
     fn segments_are_cut_at_the_fade_and_keep_caps_only_at_real_ends() {
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, ZOOM);
         let line = SceneLine {
             from: (120.0, 120.0),
             to: (120.0 + 150.0 / ZOOM, 120.0),
@@ -473,7 +436,7 @@ mod tests {
 
     #[test]
     fn polylines_fade_by_their_farthest_vertex() {
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, ZOOM);
         let points = [(120.0, 120.0), (120.0 + 104.7 / ZOOM, 120.0)];
         builder.polyline(Rgb::new(1, 1, 1), 0.8, 2.0, false, &points);
         builder.polygons(Rgb::new(2, 2, 2), 0.6, &[points.to_vec()]);
@@ -503,11 +466,8 @@ mod tests {
 
     #[test]
     fn stamps_keep_their_pixel_size() {
-        let mut builder = FrameBuilder::new(320.0, 200.0);
-        let image = ImageId::CoreLight {
-            level: 0,
-            size_step: 8,
-        };
+        let mut builder = FrameBuilder::new(320.0, 200.0, ZOOM);
+        let image = TestImage::Glow;
         builder.stamp(image, (160.0, 100.0), 40.0, 0.85);
         let frame = builder.finish();
         assert_eq!(
@@ -524,14 +484,14 @@ mod tests {
 
     #[test]
     fn screen_stamps_skip_the_zoom_and_the_fade() {
-        let mut builder = FrameBuilder::new(240.0, 240.0);
-        builder.stamp_screen(ImageId::MiniSceneBase, (230.0, 10.0), 50.0, 0.5);
-        builder.stamp_screen(ImageId::MiniSceneBase, (120.0, 120.0), 0.0, 0.5);
-        builder.stamp_screen(ImageId::MiniSceneBase, (120.0, 120.0), 10.0, 0.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, ZOOM);
+        builder.stamp_screen(TestImage::Disc, (230.0, 10.0), 50.0, 0.5);
+        builder.stamp_screen(TestImage::Disc, (120.0, 120.0), 0.0, 0.5);
+        builder.stamp_screen(TestImage::Disc, (120.0, 120.0), 10.0, 0.0);
         assert_eq!(
             builder.finish().ops,
             [Op::Stamp {
-                image: ImageId::MiniSceneBase,
+                image: TestImage::Disc,
                 centre: Point { x: 230.0, y: 10.0 },
                 half_size: 50.0,
                 alpha: 0.5,

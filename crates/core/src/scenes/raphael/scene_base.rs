@@ -11,10 +11,10 @@
 
 use super::MINI_SCENE_ZOOM;
 use super::central_core::gradient_alpha;
-use super::edge_fade::{MINI_EDGE_FADE_OUTER, edge_fade_profile};
 use super::frame::{FrameBuilder, ImageId, Rgb};
 use super::glyph_rings::glyph_ring_annuli;
 use super::hexadecagon::core_radius;
+use crate::scenes::kit::edge_fade::{MINI_EDGE_FADE_OUTER, edge_fade_profile};
 
 /// `MINI_SCENE_BASE_RGB` (`"1,4,10"`).
 pub const MINI_SCENE_BASE_RGB: Rgb = Rgb::new(1, 4, 10);
@@ -58,8 +58,8 @@ pub fn draw_mini_scene_base(builder: &mut FrameBuilder) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raphael::edge_fade::edge_fade;
-    use crate::raphael::frame::{ImageId, Op, Point};
+    use crate::scenes::kit::edge_fade::edge_fade;
+    use crate::scenes::raphael::frame::{ImageId, Op, Point};
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} != {b}");
@@ -96,7 +96,8 @@ mod tests {
     #[test]
     fn the_base_is_stamped_at_the_centre_in_final_pixels() {
         for (width, height, half_size) in [(240.0, 240.0, 101.76), (320.0, 200.0, 84.8)] {
-            let mut builder = FrameBuilder::new(width, height);
+            let mut builder =
+                FrameBuilder::new(width, height, crate::scenes::raphael::MINI_SCENE_ZOOM);
             draw_mini_scene_base(&mut builder);
             let ops = builder.finish().ops;
             let [
@@ -121,7 +122,7 @@ mod tests {
             assert!((f64::from(*size) - half_size).abs() < 1e-4, "{size}");
             assert_eq!(*alpha, 1.0);
         }
-        let mut builder = FrameBuilder::new(0.0, 0.0);
+        let mut builder = FrameBuilder::new(0.0, 0.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_mini_scene_base(&mut builder);
         assert!(builder.finish().ops.is_empty());
     }

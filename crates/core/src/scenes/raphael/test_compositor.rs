@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 
 use super::frame::{ImageId, Op, Point};
-use super::raster::{self, Bitmap};
+use super::raster;
+use crate::scenes::kit::raster::Bitmap;
 
 /// Bakes each image once and composites ops at points.
 #[derive(Default)]

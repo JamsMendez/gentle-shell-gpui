@@ -8,8 +8,8 @@ use super::central_core::{
     CENTRAL_RAY_OPACITY, draw_glow_segments, normalized_central_core_radius,
 };
 use super::frame::{FrameBuilder, ScenePoint};
-use super::math::{Mulberry32, fract};
 use super::{MINI_SCENE_ZOOM, TAU};
+use crate::scenes::kit::math::{Mulberry32, fract};
 
 pub const FOREGROUND_INCLINED_RAY_COUNT: usize = 48;
 /// Signed multiplier of every ray's angular speed.
@@ -152,8 +152,8 @@ pub fn draw_perspective_rays(builder: &mut FrameBuilder, rays: &[InclinedRay], p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raphael::central_core::CENTRAL_RAY_STROKE_COLOR;
-    use crate::raphael::frame::Op;
+    use crate::scenes::raphael::central_core::CENTRAL_RAY_STROKE_COLOR;
+    use crate::scenes::raphael::frame::Op;
 
     const PHASE: f64 = 2.5856727538923416;
 
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn rays_draw_as_one_glowing_batch() {
         let rays = create_foreground_inclined_rays(48);
-        let mut builder = FrameBuilder::new(240.0, 240.0);
+        let mut builder = FrameBuilder::new(240.0, 240.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
         draw_perspective_rays(&mut builder, &rays, PHASE);
         let ops = builder.finish().ops;
         let Some(Op::Segments {

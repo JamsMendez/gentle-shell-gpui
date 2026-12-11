@@ -1,5 +1,5 @@
 //! The native Raphael scene (mini variant): the frames of
-//! [`gentle_core::raphael::Scene`] painted with GPUI, the Companion block's
+//! [`gentle_core::scenes::raphael::Scene`] painted with GPUI, the Companion block's
 //! scene while [`gentle_core::ciel::NATIVE_RAPHAEL`] is on. Ordinary GPUI
 //! content: tooltips, menus and dialogs draw over it, so it needs no still.
 //!
@@ -49,9 +49,10 @@ use gentle_core::ciel::{
     MaskInk, PaintRun, RaphaelPacer, TurningMask, alpha_step, device_snap, nebula_to_bake,
     paint_runs, rigid_turn, round_cap, segment_quad, turning_mask,
 };
-use gentle_core::raphael::Scene;
-use gentle_core::raphael::frame::{Frame, ImageId, Op, Point as At, Rgb, Segment};
-use gentle_core::raphael::raster::{self, Bitmap};
+use gentle_core::scenes::kit::raster::Bitmap;
+use gentle_core::scenes::raphael::Scene;
+use gentle_core::scenes::raphael::frame::{Frame, ImageId, Op, Point as At, Rgb, Segment};
+use gentle_core::scenes::raphael::raster;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Corners, FillOptions, FillRule, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Path, PathBuilder, PathStyle, Pixels,
