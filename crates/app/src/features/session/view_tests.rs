@@ -1098,6 +1098,33 @@ fn the_ciel_scene_follows_the_turn_and_its_tools(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| view.ciel_scene())
     };
     assert_eq!(feed(json!({"type": "agent_start"})), Scene::Processing);
+    // A thinking block streams: Raphael, until the reply's text starts.
+    feed(json!({"type": "message_start", "message": {"role": "assistant", "content": []}}));
+    let before = changes.get();
+    assert_eq!(
+        feed(
+            json!({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+        ),
+        Scene::Raphael
+    );
+    assert_eq!(changes.get(), before + 1, "reasoning reaches the window");
+    assert_eq!(
+        feed(
+            json!({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "hmm"}})
+        ),
+        Scene::Raphael
+    );
+    assert_eq!(changes.get(), before + 1, "a delta changes nothing");
+    assert_eq!(
+        feed(
+            json!({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 1}})
+        ),
+        Scene::Processing
+    );
+    assert_eq!(changes.get(), before + 2);
+    feed(
+        json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse", "content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": ""}]}}),
+    );
     let before = changes.get();
     assert_eq!(
         feed(

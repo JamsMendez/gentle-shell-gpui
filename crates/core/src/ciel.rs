@@ -11,29 +11,44 @@
 
 use std::borrow::Cow;
 
-/// A scene the sidebar can show.
+/// A scene the sidebar can show ([`scene_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scene {
-    /// The agent's turn runs.
+    /// The agent's turn runs (the model writes, or runs other tools).
     Processing,
     /// The agent runs read-only tools or explores.
     Explorer,
     /// The agent waits.
     Idle,
+    /// The model reasons: a thinking block streams. Native only: it has no
+    /// page, and the web view shows Processing's for it ([`Scene::page`]).
+    Raphael,
 }
 
 impl Scene {
+    /// The scenes with a page (CielScenes folder).
     pub const ALL: [Scene; 3] = [Scene::Processing, Scene::Explorer, Scene::Idle];
 
-    /// The scene's folder name.
+    /// The scene's name: its page's folder name, `raphael` for Raphael.
     pub fn name(self) -> &'static str {
         match self {
             Scene::Processing => "processing",
             Scene::Explorer => "explorer",
             Scene::Idle => "idle",
+            Scene::Raphael => "raphael",
         }
     }
 
+    /// The scene whose page the web view loads for this one: itself, or
+    /// Processing for Raphael (no page).
+    pub fn page(self) -> Scene {
+        match self {
+            Scene::Raphael => Scene::Processing,
+            scene => scene,
+        }
+    }
+
+    /// A scene with a page, by its folder name.
     pub fn from_name(name: &str) -> Option<Scene> {
         Scene::ALL.into_iter().find(|scene| scene.name() == name)
     }
@@ -109,16 +124,19 @@ pub enum NativeScene {
     Idle,
     /// [`crate::scenes::explorer`].
     Explorer,
+    /// [`crate::scenes::processing`].
+    Processing,
 }
 
 /// The native scene shown for an agent's [`Scene`] ([`scene_for`]): Idle
 /// while it waits, Explorer while it only runs read-only tools, Raphael
-/// while it works otherwise, in place of Processing (not native yet).
+/// while the model reasons, Processing for the rest of its turn.
 pub fn native_scene(scene: Scene) -> NativeScene {
     match scene {
         Scene::Idle => NativeScene::Idle,
         Scene::Explorer => NativeScene::Explorer,
-        Scene::Processing => NativeScene::Raphael,
+        Scene::Processing => NativeScene::Processing,
+        Scene::Raphael => NativeScene::Raphael,
     }
 }
 
@@ -190,22 +208,47 @@ pub fn companion_caption<'a>(saved: Option<&'a str>, default: &'a str) -> &'a st
 }
 
 /// What an agent tab is doing, as far as its scene cares: whether its turn
-/// runs, and how many of the tool calls still running only explore
-/// ([`is_exploring_tool`]).
+/// runs, how many of the tool calls still running only explore
+/// ([`is_exploring_tool`]), and whether the model is inside a reasoning
+/// (thinking) block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AgentActivity {
     pub turn_running: bool,
     pub running_tools: usize,
     pub exploring_tools: usize,
+    pub reasoning: bool,
 }
 
 impl AgentActivity {
-    /// The activity a conversation shows: its turn, and the tool items
-    /// still [`ToolStatus::Running`](crate::transcript::ToolStatus).
+    /// The activity a conversation shows: its turn, the tool items still
+    /// [`ToolStatus::Running`](crate::transcript::ToolStatus), and whether
+    /// the message streaming now ends in a thinking block.
+    ///
+    /// Reasoning is known only from the provider's thinking events (Pi's
+    /// `message_update` `thinking_start` / `thinking_delta`): a thinking
+    /// block is the latest block of the message being streamed from its
+    /// first event until the next block starts (text or a tool call) or the
+    /// message ends. A provider or model that sends no thinking events never
+    /// reasons here; one that streams reasoning back into an earlier block
+    /// after text began (`openai-completions` may) reads as writing.
     pub fn of(transcript: &crate::transcript::Transcript) -> Self {
-        use crate::transcript::{Item, ToolStatus};
+        use crate::transcript::{Block, Item, ToolStatus};
+        let reasoning = transcript
+            .streaming_item()
+            .and_then(|at| transcript.items.get(at))
+            .is_some_and(|item| {
+                matches!(
+                    item,
+                    Item::Assistant {
+                        blocks,
+                        streaming: true,
+                        ..
+                    } if matches!(blocks.last(), Some(Block::Thinking(_)))
+                )
+            });
         let mut activity = AgentActivity {
             turn_running: transcript.running,
+            reasoning,
             ..AgentActivity::default()
         };
         // Running calls are the latest ones: stop once all were seen.
@@ -235,13 +278,21 @@ impl AgentActivity {
 /// The scene an agent shows: [`Scene::Idle`] while it waits (no turn runs,
 /// which includes a backend that is not running or exited);
 /// [`Scene::Explorer`] while its turn runs only exploring tools (at least
-/// one, every one [`is_exploring_tool`]); [`Scene::Processing`] while its
-/// turn runs anything else, or no tool (the model thinks or writes).
+/// one, every one [`is_exploring_tool`]); [`Scene::Processing`] while it
+/// runs any other tool; with no tool running, [`Scene::Raphael`] while the
+/// model reasons and [`Scene::Processing`] otherwise (it writes its reply
+/// or a tool call). A running tool wins over a reasoning block.
 pub fn scene_for(activity: &AgentActivity) -> Scene {
     if !activity.turn_running {
         Scene::Idle
-    } else if activity.running_tools > 0 && activity.exploring_tools == activity.running_tools {
-        Scene::Explorer
+    } else if activity.running_tools > 0 {
+        if activity.exploring_tools == activity.running_tools {
+            Scene::Explorer
+        } else {
+            Scene::Processing
+        }
+    } else if activity.reasoning {
+        Scene::Raphael
     } else {
         Scene::Processing
     }
@@ -288,10 +339,10 @@ pub const HOST_SCRIPT: &str = "(function(){window.cielSound=function(k){try{var 
 /// `<scene>/index.html`), after [`HOST_STYLE_LINK`].
 pub const HOST_SCRIPT_TAG: &str = r#"<script src="../shared/host.js"></script>"#;
 
-/// The path (relative to the scene origin) a scene loads at: its mini
-/// variant at 30 frames per second.
+/// The path (relative to the scene origin) a scene loads at: its page's
+/// ([`Scene::page`]) mini variant at 30 frames per second.
 pub fn scene_path(scene: Scene) -> String {
-    format!("{}/index.html?variant=mini&fps=30", scene.name())
+    format!("{}/index.html?variant=mini&fps=30", scene.page().name())
 }
 
 /// An alert the scene draws over itself (CielScenes `alert-overlay.js`).
@@ -1328,15 +1379,16 @@ mod tests {
     fn scene_follows_the_turn_and_its_running_tools() {
         let idle = AgentActivity::default();
         assert_eq!(scene_for(&idle), Scene::Idle);
-        let thinking = AgentActivity {
+        let writing = AgentActivity {
             turn_running: true,
             ..idle
         };
-        assert_eq!(scene_for(&thinking), Scene::Processing);
+        assert_eq!(scene_for(&writing), Scene::Processing);
         let exploring = AgentActivity {
             turn_running: true,
             running_tools: 2,
             exploring_tools: 2,
+            reasoning: false,
         };
         assert_eq!(scene_for(&exploring), Scene::Explorer);
         let mixed = AgentActivity {
@@ -1350,6 +1402,141 @@ mod tests {
             ..exploring
         };
         assert_eq!(scene_for(&stale), Scene::Idle);
+    }
+
+    #[test]
+    fn reasoning_shows_raphael_until_a_tool_runs() {
+        let reasoning = AgentActivity {
+            turn_running: true,
+            reasoning: true,
+            ..AgentActivity::default()
+        };
+        assert_eq!(scene_for(&reasoning), Scene::Raphael);
+        // A tool that runs while a block is open wins.
+        let reading = AgentActivity {
+            running_tools: 1,
+            exploring_tools: 1,
+            ..reasoning
+        };
+        assert_eq!(scene_for(&reading), Scene::Explorer);
+        let running = AgentActivity {
+            running_tools: 1,
+            ..reasoning
+        };
+        assert_eq!(scene_for(&running), Scene::Processing);
+        // No turn, no scene but Idle.
+        let stale = AgentActivity {
+            turn_running: false,
+            ..reasoning
+        };
+        assert_eq!(scene_for(&stale), Scene::Idle);
+    }
+
+    fn update(event: serde_json::Value) -> serde_json::Value {
+        json!({"type": "message_update", "assistantMessageEvent": event})
+    }
+
+    fn assistant_start() -> serde_json::Value {
+        json!({"type": "message_start", "message": {"role": "assistant", "content": []}})
+    }
+
+    #[test]
+    fn reasoning_then_a_tool_then_reasoning_then_the_reply() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&assistant_start());
+        assert_eq!(scene_of(&t), Scene::Processing, "nothing streamed yet");
+
+        // Reasoning, then a tool call: Raphael until the call starts.
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&update(
+            json!({"type": "thinking_delta", "contentIndex": 0, "delta": "Let me look."}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&update(
+            json!({"type": "thinking_end", "contentIndex": 0, "content": "Let me look."}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael, "until the next block");
+        t.apply(&update(
+            json!({"type": "toolcall_start", "contentIndex": 1}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Processing, "it writes the call");
+        t.apply(&json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse", "content": [{"type": "thinking", "thinking": "Let me look."}, {"type": "toolCall"}]}}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&start("r1", "read", json!({"path": "a.rs"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&end("r1"));
+        assert_eq!(scene_of(&t), Scene::Processing);
+
+        // Reasoning again, then the reply.
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&update(json!({"type": "text_start", "contentIndex": 1})));
+        assert_eq!(scene_of(&t), Scene::Processing, "it writes the reply");
+        t.apply(&update(
+            json!({"type": "text_delta", "contentIndex": 1, "delta": "Done."}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "thinking", "thinking": "ok"}, {"type": "text", "text": "Done."}]}}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&json!({"type": "agent_end"}));
+        t.apply(&json!({"type": "agent_settled", "aborted": false}));
+        assert_eq!(scene_of(&t), Scene::Idle);
+    }
+
+    #[test]
+    fn a_tool_that_runs_while_the_model_reasons_wins() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&start("r1", "grep", json!({})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&start("b1", "bash", json!({"command": "cargo test"})));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&end("b1"));
+        t.apply(&end("r1"));
+        assert_eq!(scene_of(&t), Scene::Raphael, "the block is still open");
+    }
+
+    #[test]
+    fn without_thinking_events_the_model_never_reasons() {
+        // A provider that sends only text: Processing all along.
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "text_delta", "contentIndex": 0, "delta": "Hi"}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        // A message that only thought, once it ended, no longer reasons.
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "thinking", "thinking": "x"}]}}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+    }
+
+    #[test]
+    fn raphael_has_no_page_and_loads_processings() {
+        assert_eq!(Scene::Raphael.page(), Scene::Processing);
+        for scene in Scene::ALL {
+            assert_eq!(scene.page(), scene);
+        }
+        assert!(!Scene::ALL.contains(&Scene::Raphael));
+        assert_eq!(Scene::from_name("raphael"), None);
+        assert_eq!(scene_path(Scene::Raphael), scene_path(Scene::Processing));
     }
 
     #[test]
@@ -1369,7 +1556,7 @@ mod tests {
         assert_eq!(scene_of(&t), Scene::Explorer);
         t.apply(&end("r1"));
         t.apply(&end("g1"));
-        // Back to the model thinking.
+        // Back to the model, no thinking block streaming.
         assert_eq!(scene_of(&t), Scene::Processing);
         t.apply(&start("s1", "subagent_run", json!({"agent": "explore"})));
         assert_eq!(scene_of(&t), Scene::Explorer);
@@ -1719,20 +1906,29 @@ mod tests {
     #[test]
     fn the_native_scene_follows_what_the_agent_does() {
         assert_eq!(native_scene(Scene::Idle), NativeScene::Idle);
-        assert_eq!(native_scene(Scene::Processing), NativeScene::Raphael);
+        assert_eq!(native_scene(Scene::Processing), NativeScene::Processing);
         assert_eq!(native_scene(Scene::Explorer), NativeScene::Explorer);
+        assert_eq!(native_scene(Scene::Raphael), NativeScene::Raphael);
         let waiting = AgentActivity::default();
         assert_eq!(native_scene(scene_for(&waiting)), NativeScene::Idle);
         let working = AgentActivity {
             turn_running: true,
             running_tools: 1,
             exploring_tools: 0,
+            reasoning: false,
         };
-        assert_eq!(native_scene(scene_for(&working)), NativeScene::Raphael);
+        assert_eq!(native_scene(scene_for(&working)), NativeScene::Processing);
+        let reasoning = AgentActivity {
+            turn_running: true,
+            reasoning: true,
+            ..AgentActivity::default()
+        };
+        assert_eq!(native_scene(scene_for(&reasoning)), NativeScene::Raphael);
         let exploring = AgentActivity {
             turn_running: true,
             running_tools: 1,
             exploring_tools: 1,
+            reasoning: true,
         };
         assert_eq!(native_scene(scene_for(&exploring)), NativeScene::Explorer);
     }

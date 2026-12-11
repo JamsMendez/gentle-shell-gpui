@@ -27,14 +27,16 @@
 //! While [`ciel::NATIVE_SCENES`] is on (as it ships now), the block
 //! paints a native scene instead ([`NativeView`], drawn by [`painter`]):
 //! Idle ([`idle`]) while the agent waits, Explorer ([`explorer`]) while it
-//! only runs read-only tools, Raphael ([`raphael`]) while it works
-//! otherwise ([`ciel::native_scene`]); no page, no still, no alert overlay
-//! and so no alert sound. The pages above stay, unused, for when it is
-//! off.
+//! only runs read-only tools, Raphael ([`raphael`]) while the model
+//! reasons (a thinking block streams), Processing ([`processing`]) for the
+//! rest of its turn ([`ciel::native_scene`]); no page, no still, no alert
+//! overlay and so no alert sound. The pages above stay, unused, for when
+//! it is off.
 
 pub mod explorer;
 pub mod idle;
 pub mod painter;
+pub mod processing;
 pub mod raphael;
 
 use std::borrow::Cow;
@@ -65,6 +67,7 @@ pub enum NativeView {
     Raphael(Entity<raphael::RaphaelView>),
     Idle(Entity<idle::IdleView>),
     Explorer(Entity<explorer::ExplorerView>),
+    Processing(Entity<processing::ProcessingView>),
 }
 
 impl NativeView {
@@ -78,6 +81,9 @@ impl NativeView {
             ciel::NativeScene::Explorer => {
                 NativeView::Explorer(cx.new(|_| explorer::ExplorerView::new()))
             }
+            ciel::NativeScene::Processing => {
+                NativeView::Processing(cx.new(|_| processing::ProcessingView::new()))
+            }
         }
     }
 
@@ -87,6 +93,7 @@ impl NativeView {
             NativeView::Raphael(_) => ciel::NativeScene::Raphael,
             NativeView::Idle(_) => ciel::NativeScene::Idle,
             NativeView::Explorer(_) => ciel::NativeScene::Explorer,
+            NativeView::Processing(_) => ciel::NativeScene::Processing,
         }
     }
 
@@ -95,6 +102,7 @@ impl NativeView {
             NativeView::Raphael(view) => view.entity_id(),
             NativeView::Idle(view) => view.entity_id(),
             NativeView::Explorer(view) => view.entity_id(),
+            NativeView::Processing(view) => view.entity_id(),
         }
     }
 
@@ -105,6 +113,7 @@ impl NativeView {
             NativeView::Raphael(view) => view.update(cx, |view, _| view.release(window)),
             NativeView::Idle(view) => view.update(cx, |view, _| view.release(window)),
             NativeView::Explorer(view) => view.update(cx, |view, _| view.release(window)),
+            NativeView::Processing(view) => view.update(cx, |view, _| view.release(window)),
         }
     }
 
@@ -115,6 +124,7 @@ impl NativeView {
             NativeView::Raphael(view) => view.read(cx).images_held(),
             NativeView::Idle(view) => view.read(cx).images_held(),
             NativeView::Explorer(view) => view.read(cx).images_held(),
+            NativeView::Processing(view) => view.read(cx).images_held(),
         }
     }
 
@@ -123,6 +133,7 @@ impl NativeView {
             NativeView::Raphael(view) => view.into(),
             NativeView::Idle(view) => view.into(),
             NativeView::Explorer(view) => view.into(),
+            NativeView::Processing(view) => view.into(),
         }
     }
 }
@@ -135,6 +146,7 @@ impl IntoElement for NativeView {
             NativeView::Raphael(view) => view.into_any_element(),
             NativeView::Idle(view) => view.into_any_element(),
             NativeView::Explorer(view) => view.into_any_element(),
+            NativeView::Processing(view) => view.into_any_element(),
         }
     }
 }

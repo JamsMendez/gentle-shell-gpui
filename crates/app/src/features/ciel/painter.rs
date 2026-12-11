@@ -1,6 +1,6 @@
 //! The native scene painter: the frames of a native Companion scene
 //! ([`SceneModel`]: [`raphael`](super::raphael), [`idle`](super::idle),
-//! [`explorer`](super::explorer))
+//! [`explorer`](super::explorer), [`processing`](super::processing))
 //! painted with GPUI. Ordinary GPUI content: tooltips, menus and dialogs
 //! draw over it, so it needs no still.
 //!
@@ -27,8 +27,8 @@
 //!   in an element of its own at the stamp's alpha (GPUI applies alpha to an
 //!   image only as an element's opacity). An image that holds still is
 //!   baked on the UI thread once and cached by id; one of a stream
-//!   ([`SceneModel::stream`]: Raphael's nebula, Idle's and Explorer's globe
-//!   and fan) is
+//!   ([`SceneModel::stream`]: Raphael's and Processing's nebula, Idle's and
+//!   Explorer's globe and fan) is
 //!   baked off the UI thread, one at a time, while the newest ready one of
 //!   that stream keeps drawing, and replaces it in GPUI's atlas.
 //!

@@ -33,8 +33,9 @@
 //! scene (`features::ciel::NativeView`) in the page's place, in the same
 //! place and size: the one `native_scene` picks for the scene above (Idle
 //! while the agent waits, Explorer while it only runs read-only tools,
-//! Raphael while it works otherwise), a new view when it
-//! changes, the last one's images dropped. No web view, no still, and the
+//! Raphael while the model reasons, Processing for the rest of its turn),
+//! a new view when it changes, the last one's images dropped. The web view
+//! has no Raphael page and shows Processing's for it (`Scene::page`). No web view, no still, and the
 //! alert is still followed but nothing shows or plays it.
 
 use std::cell::Cell;
@@ -254,7 +255,7 @@ impl Workspace {
             self.ciel.focus = focus;
             window.on_next_frame(|window, _| window.refresh());
         }
-        let scene = self.active_ciel_scene();
+        let scene = self.active_ciel_scene().page();
         let on_load = self.ciel_alert_left(Instant::now());
         let sound = ciel_sound(alert, cx);
         let mut restarted = false;
@@ -850,6 +851,13 @@ mod tests {
             assert_eq!(scene, Scene::Processing);
             assert_eq!(same.entity_id(), page.entity_id(), "the page is reused");
 
+            // Reasoning has no page: Processing's stays, not reloaded.
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
+            ws.sync_ciel(true, false, window, cx);
+            let (same, scene) = ws.ciel_page().unwrap();
+            assert_eq!(scene, Scene::Processing);
+            assert_eq!(same.entity_id(), page.entity_id());
+
             // Covered: the page stays, out of sight.
             ws.sync_ciel(true, true, window, cx);
             assert!(ws.ciel_page().is_some());
@@ -1438,6 +1446,7 @@ mod tests {
     const IDLE: &str = crate::features::ciel::idle::SELECTOR;
     const RAPHAEL: &str = crate::features::ciel::raphael::SELECTOR;
     const EXPLORER: &str = crate::features::ciel::explorer::SELECTOR;
+    const PROCESSING: &str = crate::features::ciel::processing::SELECTOR;
 
     /// The native scene paints inside `block`, with no page and no still:
     /// the Idle one, as the agent waits.
@@ -1548,12 +1557,20 @@ mod tests {
             assert_ne!(exploring.entity_id(), scene.entity_id());
             assert!(ws.ciel_page().is_none());
 
-            // Working: Raphael, in a view of its own.
+            // Reasoning: Raphael, in a view of its own.
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
+            ws.sync_ciel(true, false, window, cx);
+            let reasoning = ws.ciel_native().expect("the reasoning scene");
+            assert_eq!(reasoning.scene(), NativeScene::Raphael);
+            assert_ne!(reasoning.entity_id(), exploring.entity_id());
+            assert!(ws.ciel_page().is_none());
+
+            // Working: Processing, in a view of its own.
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
             ws.sync_ciel(true, false, window, cx);
             let working = ws.ciel_native().expect("the working scene");
-            assert_eq!(working.scene(), NativeScene::Raphael);
-            assert_ne!(working.entity_id(), exploring.entity_id());
+            assert_eq!(working.scene(), NativeScene::Processing);
+            assert_ne!(working.entity_id(), reasoning.entity_id());
             assert!(ws.ciel_page().is_none());
 
             // Hidden: it goes.
@@ -1575,7 +1592,7 @@ mod tests {
 
         let pane = workspace.update_in(&mut cx, |ws, window, cx| {
             let pane = file_tab(ws, "a.txt", window, cx);
-            ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
             cx.notify();
             pane
         });
@@ -1622,7 +1639,7 @@ mod tests {
         assert_eq!(cx.update(|_, cx| again.images_held(cx)), 0, "Idle's went");
         assert!(cx.update(|_, cx| explorer.images_held(cx)) > 0, "it drew");
 
-        // Working: Raphael again, and Explorer's images go.
+        // Working: Processing, and Explorer's images go.
         workspace.update(&mut cx, |ws, cx| {
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
             cx.notify();
@@ -1630,9 +1647,27 @@ mod tests {
         redraw(&mut cx);
         let working = workspace
             .read_with(&cx, |ws, _| ws.ciel_native())
-            .expect("the Raphael scene again");
-        assert_eq!(working.scene(), NativeScene::Raphael);
+            .expect("the Processing scene");
+        assert_eq!(working.scene(), NativeScene::Processing);
+        let block = cx.debug_bounds(LEFT).expect("the block");
+        let scene = cx.debug_bounds(PROCESSING).expect("Processing draws");
+        assert!(within(scene, block), "{scene:?} inside {block:?}");
         assert_eq!(cx.update(|_, cx| explorer.images_held(cx)), 0);
         assert!(cx.debug_bounds(EXPLORER).is_none());
+        assert!(cx.update(|_, cx| working.images_held(cx)) > 0, "it drew");
+
+        // Reasoning again: Raphael, and Processing's images go.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        let reasoning = workspace
+            .read_with(&cx, |ws, _| ws.ciel_native())
+            .expect("the Raphael scene again");
+        assert_eq!(reasoning.scene(), NativeScene::Raphael);
+        assert_eq!(cx.update(|_, cx| working.images_held(cx)), 0);
+        assert!(cx.debug_bounds(PROCESSING).is_none());
+        assert!(cx.debug_bounds(RAPHAEL).is_some());
     }
 }
