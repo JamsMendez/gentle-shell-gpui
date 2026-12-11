@@ -12,6 +12,10 @@
 //! Configuration (`companionName`; empty: the language's "Companion") shows
 //! in a one-line caption under the scene ([`name_caption`]).
 //!
+//! The native scenes paint at most 30 or 60 frames a second, a setting
+//! (`companionFps`, 60 by default: [`ciel::CompanionFps`]) kept here and
+//! read by the [`painter`] on every refresh, so a change applies at once.
+//!
 //! The alert sounds are the person's own (none ships with the app): a file
 //! picked in Configuration is copied into `ciel-sounds/` next to the app's
 //! `settings.json` (`failed.<ext>`, `warning.<ext>`), its name saved there
@@ -365,6 +369,11 @@ struct CielSceneChoice(Placement);
 
 impl Global for CielSceneChoice {}
 
+/// The native scenes' chosen frame rate.
+struct CompanionFpsChoice(ciel::CompanionFps);
+
+impl Global for CompanionFpsChoice {}
+
 /// The companion's saved name (`None`: the default).
 #[derive(Clone, Default)]
 struct CompanionName(Option<String>);
@@ -402,6 +411,10 @@ pub fn init(cx: &mut App) {
     let placement = path.as_deref().map_or(Placement::Off, read);
     cx.set_global(CielSceneChoice(placement));
     cx.set_global(CompanionName(path.as_deref().and_then(read_name)));
+    cx.set_global(CompanionFpsChoice(
+        path.as_deref()
+            .map_or_else(ciel::CompanionFps::default, read_fps),
+    ));
     cx.set_global(
         path.as_deref()
             .map_or_else(CielSounds::default, CielSounds::read),
@@ -429,6 +442,34 @@ pub fn set_placement(placement: Placement, cx: &mut App) {
 #[cfg(test)]
 pub fn set_for_test(placement: Placement, cx: &mut App) {
     cx.set_global(CielSceneChoice(placement));
+}
+
+/// The most frames a second the native scenes paint (Configuration ›
+/// Appearance › Workspace; 60 until one is chosen).
+pub fn companion_fps(cx: &App) -> ciel::CompanionFps {
+    cx.try_global::<CompanionFpsChoice>()
+        .map_or_else(ciel::CompanionFps::default, |choice| choice.0)
+}
+
+/// Choose the native scenes' frame rate and save it; the scenes take it
+/// from their next frame.
+pub fn set_companion_fps(fps: ciel::CompanionFps, cx: &mut App) {
+    if companion_fps(cx) == fps {
+        return;
+    }
+    cx.set_global(CompanionFpsChoice(fps));
+    cx.refresh_windows();
+    if let Some(path) = themes::store_path()
+        && let Err(err) = write_fps(&path, fps)
+    {
+        eprintln!("gentle-shell-gpui: could not save the Companion frame rate: {err}");
+    }
+}
+
+/// A frame rate a test runs with, without writing the user's settings.
+#[cfg(test)]
+pub fn set_companion_fps_for_test(fps: ciel::CompanionFps, cx: &mut App) {
+    cx.set_global(CompanionFpsChoice(fps));
 }
 
 /// The companion's saved name (`None`: none given, the default shows).
@@ -682,6 +723,17 @@ fn read(path: &Path) -> Placement {
 /// Save the choice in the settings file at `path`, keeping its other keys.
 fn write(path: &Path, placement: Placement) -> std::io::Result<()> {
     themes::write_key(path, ciel::SETTINGS_KEY, placement.to_json())
+}
+
+/// The frame rate saved in the settings file at `path` (60 when missing).
+fn read_fps(path: &Path) -> ciel::CompanionFps {
+    ciel::CompanionFps::from_json(themes::read_key(path, ciel::COMPANION_FPS_KEY).as_ref())
+}
+
+/// Save the frame rate in the settings file at `path`, keeping its other
+/// keys.
+fn write_fps(path: &Path, fps: ciel::CompanionFps) -> std::io::Result<()> {
+    themes::write_key(path, ciel::COMPANION_FPS_KEY, fps.to_json())
 }
 
 /// The companion's name saved in the settings file at `path`.
@@ -1004,6 +1056,42 @@ mod tests {
         std::fs::write(&path, r#"{"companionName":"   "}"#).unwrap();
         assert_eq!(read_name(&path), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_companion_frame_rate_is_saved_and_read_back() {
+        use ciel::CompanionFps;
+        let dir = scratch("fps");
+        let path = dir.join("settings.json");
+        assert_eq!(read_fps(&path), CompanionFps::Sixty, "60 without a file");
+        std::fs::write(&path, r#"{"theme":"Nord"}"#).unwrap();
+        assert_eq!(read_fps(&path), CompanionFps::Sixty, "60 without the key");
+
+        write_fps(&path, CompanionFps::Thirty).unwrap();
+        assert_eq!(read_fps(&path), CompanionFps::Thirty);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["companionFps"], serde_json::json!(30));
+        assert_eq!(saved["theme"], serde_json::json!("Nord"), "other keys stay");
+
+        write_fps(&path, CompanionFps::Sixty).unwrap();
+        assert_eq!(read_fps(&path), CompanionFps::Sixty);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["companionFps"], serde_json::json!(60));
+
+        std::fs::write(&path, r#"{"companionFps":45}"#).unwrap();
+        assert_eq!(read_fps(&path), CompanionFps::Sixty, "anything else: 60");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn the_companion_frame_rate_is_60_until_one_is_chosen(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            assert_eq!(companion_fps(cx), ciel::CompanionFps::Sixty);
+            set_companion_fps_for_test(ciel::CompanionFps::Thirty, cx);
+            assert_eq!(companion_fps(cx).fps(), 30.);
+        });
     }
 
     #[gpui::test]

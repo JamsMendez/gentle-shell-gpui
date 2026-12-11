@@ -32,8 +32,10 @@
 //!   baked off the UI thread, one at a time, while the newest ready one of
 //!   that stream keeps drawing, and replaces it in GPUI's atlas.
 //!
-//! Frames follow the display's refresh, at most [`RAPHAEL_FPS`] a second
-//! ([`RaphaelPacer`] skips refreshes of a faster display), and show the
+//! Frames follow the display's refresh, at most the chosen rate a second
+//! (`companionFps`: 30, or 60 by default, [`RAPHAEL_FPS`]; read on every
+//! refresh, so a change applies at once; [`RaphaelPacer`] skips refreshes
+//! of a faster display), and show the
 //! scene at the time elapsed since it started, so it moves at the same
 //! speed at any frame rate. It moves while the block is drawn and the
 //! window lets motion run (in front, or behind with Animate in the
@@ -465,7 +467,10 @@ impl<S: SceneModel> SceneView<S> {
     /// for the next refresh.
     fn refreshed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.asked = false;
-        if self.pacer.paint_at(self.elapsed_ms()) {
+        if self
+            .pacer
+            .paint_at(self.elapsed_ms(), super::companion_fps(cx).fps())
+        {
             cx.notify();
         } else {
             self.ask_refresh(window, cx);

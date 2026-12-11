@@ -542,6 +542,18 @@ const CIEL_PLACEMENTS: [(gentle_core::ciel::Placement, &str); 4] = [
     ),
 ];
 
+/// The native scenes' frame rates, as the selector lists them.
+const COMPANION_FPS: [(gentle_core::ciel::CompanionFps, &str); 2] = [
+    (
+        gentle_core::ciel::CompanionFps::Thirty,
+        "settings.appearance.layout.companion_fps_30",
+    ),
+    (
+        gentle_core::ciel::CompanionFps::Sixty,
+        "settings.appearance.layout.companion_fps_60",
+    ),
+];
+
 fn visibility_row(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -601,6 +613,7 @@ impl SettingsView {
             language::text(cx, "settings.appearance.layout.tabs_hint").into();
         let columns = Grid::PAIR.columns(self.preview_fit());
         let ciel_placement = crate::features::ciel::placement(cx);
+        let companion_fps = crate::features::ciel::companion_fps(cx);
 
         section_described(
             IconName::PanelLeft,
@@ -797,6 +810,20 @@ impl SettingsView {
                     .position(|(placement, _)| *placement == ciel_placement),
                 cx.listener(|_, index: &usize, _, cx| {
                     crate::features::ciel::set_placement(CIEL_PLACEMENTS[*index].0, cx)
+                }),
+            ),
+        ))
+        .child(setting(
+            language::text(cx, "settings.appearance.layout.companion_fps"),
+            Some(language::text(cx, "settings.appearance.layout.companion_fps_hint").into()),
+            ui::segmented(
+                "layout-companion-fps",
+                &COMPANION_FPS.map(|(_, key)| language::text(cx, key)),
+                COMPANION_FPS
+                    .iter()
+                    .position(|(fps, _)| *fps == companion_fps),
+                cx.listener(|_, index: &usize, _, cx| {
+                    crate::features::ciel::set_companion_fps(COMPANION_FPS[*index].0, cx)
                 }),
             ),
         ))
