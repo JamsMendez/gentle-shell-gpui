@@ -24,11 +24,15 @@
 //! ([`decode_still`]), so a dialog, a menu or a tooltip draws over the
 //! scene instead of over an empty block.
 //!
-//! While [`ciel::NATIVE_RAPHAEL`] is on (as it ships now), the block
-//! paints the native Raphael scene instead ([`raphael`]): no page, no
-//! still, no alert overlay and so no alert sound. The pages above stay,
-//! unused, for when it is off.
+//! While [`ciel::NATIVE_SCENES`] is on (as it ships now), the block
+//! paints a native scene instead ([`NativeView`], drawn by [`painter`]):
+//! Idle ([`idle`]) while the agent waits, Raphael ([`raphael`]) while it
+//! works ([`ciel::native_scene`]); no page, no still, no alert overlay
+//! and so no alert sound. The pages above stay, unused, for when it is
+//! off.
 
+pub mod idle;
+pub mod painter;
 pub mod raphael;
 
 use std::borrow::Cow;
@@ -53,12 +57,82 @@ use crate::shared::{language, themes, ui};
 /// the next frame is laid out.
 pub type Measured = Rc<Cell<Option<Bounds<Pixels>>>>;
 
-/// What the block shows: the scene's page in a web view, or the native
-/// Raphael scene ([`ciel::NATIVE_RAPHAEL`]).
+/// A native scene's view ([`ciel::NATIVE_SCENES`]).
+#[derive(Clone)]
+pub enum NativeView {
+    Raphael(Entity<raphael::RaphaelView>),
+    Idle(Entity<idle::IdleView>),
+}
+
+impl NativeView {
+    /// A new view of `scene`, its clock starting now.
+    pub fn new(scene: ciel::NativeScene, cx: &mut App) -> Self {
+        match scene {
+            ciel::NativeScene::Raphael => {
+                NativeView::Raphael(cx.new(|_| raphael::RaphaelView::new()))
+            }
+            ciel::NativeScene::Idle => NativeView::Idle(cx.new(|_| idle::IdleView::new())),
+        }
+    }
+
+    /// The scene it paints.
+    pub fn scene(&self) -> ciel::NativeScene {
+        match self {
+            NativeView::Raphael(_) => ciel::NativeScene::Raphael,
+            NativeView::Idle(_) => ciel::NativeScene::Idle,
+        }
+    }
+
+    pub fn entity_id(&self) -> EntityId {
+        match self {
+            NativeView::Raphael(view) => view.entity_id(),
+            NativeView::Idle(view) => view.entity_id(),
+        }
+    }
+
+    /// Drop its images from GPUI's atlas: it goes (hidden, or another
+    /// scene shows).
+    pub fn release(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            NativeView::Raphael(view) => view.update(cx, |view, _| view.release(window)),
+            NativeView::Idle(view) => view.update(cx, |view, _| view.release(window)),
+        }
+    }
+
+    /// The images it holds in GPUI's atlas.
+    #[cfg(test)]
+    pub fn images_held(&self, cx: &App) -> usize {
+        match self {
+            NativeView::Raphael(view) => view.read(cx).images_held(),
+            NativeView::Idle(view) => view.read(cx).images_held(),
+        }
+    }
+
+    fn view(self) -> AnyView {
+        match self {
+            NativeView::Raphael(view) => view.into(),
+            NativeView::Idle(view) => view.into(),
+        }
+    }
+}
+
+impl IntoElement for NativeView {
+    type Element = AnyElement;
+
+    fn into_element(self) -> AnyElement {
+        match self {
+            NativeView::Raphael(view) => view.into_any_element(),
+            NativeView::Idle(view) => view.into_any_element(),
+        }
+    }
+}
+
+/// What the block shows: the scene's page in a web view, or a native
+/// scene ([`ciel::NATIVE_SCENES`]).
 #[derive(Clone)]
 pub enum ScenePage {
     Web(Entity<WebSurface>),
-    Native(Entity<raphael::RaphaelView>),
+    Native(NativeView),
 }
 
 impl ScenePage {
@@ -78,34 +152,35 @@ impl IntoElement for ScenePage {
             ScenePage::Web(page) => page.into_any_element(),
             // Cached: the window's other redraws reuse its last frame, so
             // it only draws anew when it asks to (or the window refreshes).
-            ScenePage::Native(scene) => AnyView::from(scene)
+            ScenePage::Native(scene) => scene
+                .view()
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
         }
     }
 }
 
-/// The block paints the native Raphael scene: [`ciel::NATIVE_RAPHAEL`]
-/// (a test may choose either, [`set_native_raphael_for_test`]).
-pub fn native_raphael(cx: &App) -> bool {
+/// The block paints the native scenes: [`ciel::NATIVE_SCENES`] (a test
+/// may choose either, [`set_native_scenes_for_test`]).
+pub fn native_scenes(cx: &App) -> bool {
     #[cfg(test)]
-    if let Some(choice) = cx.try_global::<NativeRaphaelForTest>() {
+    if let Some(choice) = cx.try_global::<NativeScenesForTest>() {
         return choice.0;
     }
     let _ = cx;
-    ciel::NATIVE_RAPHAEL
+    ciel::NATIVE_SCENES
 }
 
 #[cfg(test)]
-struct NativeRaphaelForTest(bool);
+struct NativeScenesForTest(bool);
 
 #[cfg(test)]
-impl Global for NativeRaphaelForTest {}
+impl Global for NativeScenesForTest {}
 
-/// The scene a test runs with: the native Raphael scene or the web pages.
+/// The scenes a test runs with: the native scenes or the web pages.
 #[cfg(test)]
-pub fn set_native_raphael_for_test(native: bool, cx: &mut App) {
-    cx.set_global(NativeRaphaelForTest(native));
+pub fn set_native_scenes_for_test(native: bool, cx: &mut App) {
+    cx.set_global(NativeScenesForTest(native));
 }
 
 /// The scene's place at the bottom of a task panel

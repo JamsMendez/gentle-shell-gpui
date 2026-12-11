@@ -92,12 +92,35 @@ impl Placement {
 }
 
 /// The switch that picks what the Companion block paints: `true`, the
-/// native Raphael scene (mini variant, [`crate::raphael`]) painted by the
-/// app, wherever the block is placed, with no web view, no still and no
-/// alert overlay; `false`, the CielScenes pages ([`Scene`]) in a web view,
-/// as before. A constant while the native scene is tried out: the web
-/// scenes, their assets and their code stay, unused while it is on.
-pub const NATIVE_RAPHAEL: bool = true;
+/// native scenes (mini variant, [`crate::scenes`]) painted by the app,
+/// wherever the block is placed, the one [`native_scene`] picks for the
+/// agent's [`Scene`], with no web view, no still and no alert overlay;
+/// `false`, the CielScenes pages ([`Scene`]) in a web view, as before. A
+/// constant while the native scenes are tried out: the web scenes, their
+/// assets and their code stay, unused while it is on.
+pub const NATIVE_SCENES: bool = true;
+
+/// A scene the app paints natively ([`NATIVE_SCENES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeScene {
+    /// [`crate::scenes::raphael`].
+    Raphael,
+    /// [`crate::scenes::idle`].
+    Idle,
+}
+
+/// The native scene shown for an agent's [`Scene`] ([`scene_for`]): Idle
+/// while it waits, Raphael while it works, in place of Processing (not
+/// native yet).
+pub fn native_scene(scene: Scene) -> NativeScene {
+    match scene {
+        Scene::Idle => NativeScene::Idle,
+        // T13 (ciel-raphael-native) ports the Explorer scene; until then
+        // an agent that only explores shows the Idle scene.
+        Scene::Explorer => NativeScene::Idle,
+        Scene::Processing => NativeScene::Raphael,
+    }
+}
 
 /// The sidebar block's largest side (at 100 % interface size): the mini
 /// scene is a circle as wide as the block's shorter side.
@@ -530,12 +553,12 @@ pub enum PaintRun {
     Stamp(usize),
 }
 
-/// `ops` split into [`PaintRun`]s, in paint order.
-pub fn paint_runs(ops: &[crate::scenes::raphael::frame::Op]) -> Vec<PaintRun> {
+/// `ops` (of any native scene) split into [`PaintRun`]s, in paint order.
+pub fn paint_runs<I>(ops: &[crate::scenes::kit::frame::Op<I>]) -> Vec<PaintRun> {
     let mut runs = Vec::new();
     let mut shapes: Option<usize> = None;
     for (at, op) in ops.iter().enumerate() {
-        if matches!(op, crate::scenes::raphael::frame::Op::Stamp { .. }) {
+        if matches!(op, crate::scenes::kit::frame::Op::Stamp { .. }) {
             if let Some(start) = shapes.take() {
                 runs.push(PaintRun::Shapes(start..at));
             }
@@ -748,14 +771,15 @@ pub fn alpha_step(alpha: f32) -> u8 {
     (alpha.clamp(0., 1.) * 255.).round() as u8
 }
 
-/// The nebula image to bake now, off the UI thread: the one the frame
-/// wants, unless it is the one `ready` (drawn meanwhile, however old) or
-/// another bake is on its way (one at a time; the next frame asks again).
-pub fn nebula_to_bake(
-    wanted: crate::scenes::raphael::frame::ImageId,
-    ready: Option<crate::scenes::raphael::frame::ImageId>,
-    baking: Option<crate::scenes::raphael::frame::ImageId>,
-) -> Option<crate::scenes::raphael::frame::ImageId> {
+/// The streamed image (one that changes as the scene runs, as Raphael's
+/// nebula) to bake now, off the UI thread: the one the frame wants, unless
+/// it is the one `ready` (drawn meanwhile, however old) or another bake of
+/// that stream is on its way (one at a time; the next frame asks again).
+pub fn stream_to_bake<I: Copy + PartialEq>(
+    wanted: I,
+    ready: Option<I>,
+    baking: Option<I>,
+) -> Option<I> {
     (ready != Some(wanted) && baking.is_none()).then_some(wanted)
 }
 
@@ -1688,8 +1712,24 @@ mod tests {
     }
 
     #[test]
-    fn the_companion_ships_with_the_native_raphael_scene() {
-        const { assert!(NATIVE_RAPHAEL) };
+    fn the_companion_ships_with_the_native_scenes() {
+        const { assert!(NATIVE_SCENES) };
+    }
+
+    #[test]
+    fn the_native_scene_follows_what_the_agent_does() {
+        assert_eq!(native_scene(Scene::Idle), NativeScene::Idle);
+        assert_eq!(native_scene(Scene::Processing), NativeScene::Raphael);
+        // Until the Explorer scene is native.
+        assert_eq!(native_scene(Scene::Explorer), NativeScene::Idle);
+        let waiting = AgentActivity::default();
+        assert_eq!(native_scene(scene_for(&waiting)), NativeScene::Idle);
+        let working = AgentActivity {
+            turn_running: true,
+            running_tools: 1,
+            exploring_tools: 0,
+        };
+        assert_eq!(native_scene(scene_for(&working)), NativeScene::Raphael);
     }
 
     fn close(a: f64, b: f64) {
@@ -1888,7 +1928,7 @@ mod tests {
                 PaintRun::Shapes(5..6),
             ]
         );
-        assert!(paint_runs(&[]).is_empty());
+        assert!(paint_runs::<ImageId>(&[]).is_empty());
     }
 
     #[test]
@@ -1984,11 +2024,11 @@ mod tests {
     #[test]
     fn the_nebula_bakes_one_at_a_time_and_never_again_once_ready() {
         let step = |step| ImageId::MiniNebula { step, side_px: 108 };
-        assert_eq!(nebula_to_bake(step(1), None, None), Some(step(1)));
-        assert_eq!(nebula_to_bake(step(1), Some(step(1)), None), None);
-        assert_eq!(nebula_to_bake(step(2), Some(step(1)), None), Some(step(2)));
+        assert_eq!(stream_to_bake(step(1), None, None), Some(step(1)));
+        assert_eq!(stream_to_bake(step(1), Some(step(1)), None), None);
+        assert_eq!(stream_to_bake(step(2), Some(step(1)), None), Some(step(2)));
         assert_eq!(
-            nebula_to_bake(step(3), Some(step(1)), Some(step(2))),
+            stream_to_bake(step(3), Some(step(1)), Some(step(2))),
             None,
             "one on its way"
         );
@@ -1996,6 +2036,6 @@ mod tests {
             step: 2,
             side_px: 140,
         };
-        assert_eq!(nebula_to_bake(wider, Some(step(2)), None), Some(wider));
+        assert_eq!(stream_to_bake(wider, Some(step(2)), None), Some(wider));
     }
 }
