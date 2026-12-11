@@ -594,14 +594,58 @@ pub fn still_due(clock: StillClock) -> bool {
     }
 }
 
-/// Frames per second the native Raphael scene paints at most.
+/// Frames per second the native scenes paint at most by default
+/// ([`CompanionFps::Sixty`]).
 pub const RAPHAEL_FPS: f64 = 60.;
 
-/// Paces the native Raphael scene on the display's refresh: every refresh
-/// asks [`RaphaelPacer::paint_at`] whether it paints a new frame, so the
-/// scene keeps to [`RAPHAEL_FPS`] on a faster display and to the display's
-/// own rate on a slower one. The scene's clock is not the pacer's: frames
-/// show the scene at the time they paint.
+/// Key of the app's `settings.json`: the native scenes' frame rate
+/// ([`CompanionFps`]).
+pub const COMPANION_FPS_KEY: &str = "companionFps";
+
+/// The most frames a second the native Companion scenes paint: 30 or 60
+/// (the default, [`RAPHAEL_FPS`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompanionFps {
+    Thirty,
+    #[default]
+    Sixty,
+}
+
+impl CompanionFps {
+    pub const ALL: [CompanionFps; 2] = [CompanionFps::Thirty, CompanionFps::Sixty];
+
+    /// Frames per second.
+    pub fn fps(self) -> f64 {
+        match self {
+            CompanionFps::Thirty => 30.,
+            CompanionFps::Sixty => RAPHAEL_FPS,
+        }
+    }
+
+    /// The saved choice: the number 30 or 60; anything else, or nothing,
+    /// is 60.
+    pub fn from_json(value: Option<&serde_json::Value>) -> Self {
+        match value.and_then(serde_json::Value::as_u64) {
+            Some(30) => CompanionFps::Thirty,
+            _ => CompanionFps::Sixty,
+        }
+    }
+
+    /// The saved value: the number 30 or 60.
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            CompanionFps::Thirty => serde_json::json!(30),
+            CompanionFps::Sixty => serde_json::json!(60),
+        }
+    }
+}
+
+/// Paces a native scene on the display's refresh: every refresh asks
+/// [`RaphaelPacer::paint_at`] whether it paints a new frame, so the scene
+/// keeps to the chosen rate ([`CompanionFps`]) on a faster display and to
+/// the display's own rate on a slower one. The scene's clock is not the
+/// pacer's: frames show the scene at the time they paint, so it moves at
+/// the same speed at any rate.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RaphaelPacer {
     /// When the next frame is due, in milliseconds on the caller's clock.
@@ -609,13 +653,14 @@ pub struct RaphaelPacer {
 }
 
 impl RaphaelPacer {
-    /// Whether the refresh at `now_ms` paints a new frame. Frames fall
-    /// due every 1/[`RAPHAEL_FPS`] of a second; a refresh up to a quarter of
-    /// that early paints the frame due (so a 60 Hz display's jitter skips
-    /// none), and one later than a quarter starts the cadence over from
-    /// itself instead of painting the missed frames.
-    pub fn paint_at(&mut self, now_ms: f64) -> bool {
-        let interval = 1000. / RAPHAEL_FPS;
+    /// Whether the refresh at `now_ms` paints a new frame at `fps` frames
+    /// a second at most. Frames fall due every 1/`fps` of a second; a
+    /// refresh up to a quarter of that early paints the frame due (so a
+    /// 60 Hz display's jitter skips none), and one later than a quarter
+    /// starts the cadence over from itself instead of painting the missed
+    /// frames. A new `fps` applies from the next frame due.
+    pub fn paint_at(&mut self, now_ms: f64, fps: f64) -> bool {
+        let interval = 1000. / fps;
         let slack = interval / 4.;
         self.due_ms = match self.due_ms {
             Some(due) if now_ms + slack < due => return false,
@@ -2022,12 +2067,91 @@ mod tests {
     /// Frames `pacer` paints over `seconds` of a display refreshing at
     /// `hz`, each refresh `jitter(i)` milliseconds off its slot.
     fn paints(hz: f64, seconds: f64, jitter: impl Fn(usize) -> f64) -> Vec<f64> {
+        paints_at(RAPHAEL_FPS, hz, seconds, jitter)
+    }
+
+    /// [`paints`] at `fps` frames a second at most.
+    fn paints_at(fps: f64, hz: f64, seconds: f64, jitter: impl Fn(usize) -> f64) -> Vec<f64> {
         let mut pacer = RaphaelPacer::default();
         let refreshes = (hz * seconds) as usize;
         (0..refreshes)
             .map(|i| i as f64 * 1000. / hz + jitter(i))
-            .filter(|&now| pacer.paint_at(now))
+            .filter(|&now| pacer.paint_at(now, fps))
             .collect()
+    }
+
+    #[test]
+    fn the_companion_frame_rate_is_30_or_60_and_60_by_default() {
+        assert_eq!(COMPANION_FPS_KEY, "companionFps");
+        assert_eq!(CompanionFps::default(), CompanionFps::Sixty);
+        assert_eq!(CompanionFps::Sixty.fps(), RAPHAEL_FPS);
+        assert_eq!(CompanionFps::Sixty.fps(), 60.);
+        assert_eq!(CompanionFps::Thirty.fps(), 30.);
+        assert_eq!(
+            CompanionFps::ALL,
+            [CompanionFps::Thirty, CompanionFps::Sixty]
+        );
+        assert_eq!(
+            CompanionFps::from_json(Some(&json!(30))),
+            CompanionFps::Thirty
+        );
+        assert_eq!(
+            CompanionFps::from_json(Some(&json!(60))),
+            CompanionFps::Sixty
+        );
+        for other in [
+            json!(null),
+            json!(0),
+            json!(45),
+            json!(120),
+            json!(30.5),
+            json!("30"),
+            json!(true),
+        ] {
+            assert_eq!(
+                CompanionFps::from_json(Some(&other)),
+                CompanionFps::Sixty,
+                "{other}"
+            );
+        }
+        assert_eq!(CompanionFps::from_json(None), CompanionFps::Sixty);
+        assert_eq!(CompanionFps::Thirty.to_json(), json!(30));
+        assert_eq!(CompanionFps::Sixty.to_json(), json!(60));
+        for choice in CompanionFps::ALL {
+            assert_eq!(CompanionFps::from_json(Some(&choice.to_json())), choice);
+        }
+    }
+
+    #[test]
+    fn at_30_fps_any_display_paints_at_most_thirty_frames_a_second() {
+        for hz in [60., 120., 144., 165., 240.] {
+            let painted = paints_at(30., hz, 10., |_| 0.);
+            assert!(
+                (290..=301).contains(&painted.len()),
+                "{hz} Hz: {} frames",
+                painted.len()
+            );
+            let shortest = painted
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .fold(f64::INFINITY, f64::min);
+            assert!(shortest >= 0.75 * 1000. / 30., "{hz} Hz: {shortest} ms");
+        }
+        // A 60 Hz display's jitter skips none of its every other refresh.
+        let jitter = |i: usize| [0., 3., -3., 1.5, -2., 2.5][i % 6];
+        assert_eq!(paints_at(30., 60., 10., jitter).len(), 300);
+        // A slower display still paints every refresh.
+        assert_eq!(paints_at(30., 24., 10., |_| 0.).len(), 240);
+    }
+
+    #[test]
+    fn a_new_frame_rate_applies_from_the_next_frame() {
+        let mut pacer = RaphaelPacer::default();
+        assert!(pacer.paint_at(0., 60.));
+        assert!(pacer.paint_at(1000. / 60., 30.));
+        // Now 30: the frame after is due a 30th of a second later.
+        assert!(!pacer.paint_at(2000. / 60., 30.));
+        assert!(pacer.paint_at(1000. / 60. + 1000. / 30., 30.));
     }
 
     #[test]
@@ -2068,13 +2192,13 @@ mod tests {
     #[test]
     fn a_late_refresh_restarts_the_cadence_without_catching_up() {
         let mut pacer = RaphaelPacer::default();
-        assert!(pacer.paint_at(0.));
+        assert!(pacer.paint_at(0., RAPHAEL_FPS));
         // The UI thread stalls for 200 ms: one frame, then the cadence
         // starts over from it instead of painting the missed ones.
-        assert!(pacer.paint_at(200.));
-        assert!(!pacer.paint_at(205.));
-        assert!(!pacer.paint_at(210.));
-        assert!(pacer.paint_at(200. + 1000. / RAPHAEL_FPS));
+        assert!(pacer.paint_at(200., RAPHAEL_FPS));
+        assert!(!pacer.paint_at(205., RAPHAEL_FPS));
+        assert!(!pacer.paint_at(210., RAPHAEL_FPS));
+        assert!(pacer.paint_at(200. + 1000. / RAPHAEL_FPS, RAPHAEL_FPS));
     }
 
     #[test]
