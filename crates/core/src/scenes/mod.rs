@@ -2,5 +2,6 @@
 //! clocks, CPU rasters) that each produce a renderer-agnostic display list
 //! the app paints with GPUI. [`kit`] holds what every scene shares.
 
+pub mod idle;
 pub mod kit;
 pub mod raphael;
