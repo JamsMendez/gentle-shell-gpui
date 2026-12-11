@@ -17,6 +17,10 @@
 //!    through [`light::draw_spark`]),
 //! 4. chroma fan and glow sparks ([`light::draw`]),
 //! 5. edge fade, folded into every op by the builder.
+//!
+//! [`Scene::layers`] hands the same ops out in three [`Layers`] (the
+//! bases, what the Explorer's blue tint covers, the light), so the Explorer
+//! scene assembles on Idle's frame instead of a copy of it.
 
 pub mod earth;
 pub mod light;
@@ -53,6 +57,38 @@ pub fn bake(image: &ImageId) -> Bitmap {
     }
 }
 
+/// One Idle frame split where the Explorer's blue tint (`drawBlueRingTint`,
+/// drawn right after the Earth) begins and ends. Each layer is in paint
+/// order, all three at the frame's size; [`Layers::into_frame`] is the
+/// Idle frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layers {
+    pub width: f32,
+    pub height: f32,
+    /// The ring bases: the JS paints them after the tint with
+    /// `destination-over`, so the tint never reaches them.
+    pub bases: Vec<Op>,
+    /// Disc border, rings, inner ring, then the Earth (globe, rim, flare):
+    /// everything the tint's `source-atop` covers.
+    pub under_tint: Vec<Op>,
+    /// The chroma fan and the glow sparks, drawn after the tint.
+    pub light: Vec<Op>,
+}
+
+impl Layers {
+    /// The layers in paint order: one frame.
+    pub fn into_frame(self) -> Frame {
+        let mut ops = self.bases;
+        ops.extend(self.under_tint);
+        ops.extend(self.light);
+        Frame {
+            width: self.width,
+            height: self.height,
+            ops,
+        }
+    }
+}
+
 /// The scene's seeded rings, with their layout for the last frame size.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
@@ -73,9 +109,16 @@ impl Scene {
     /// frame shown at `scale_factor` device pixels per logical pixel (the
     /// JS `DPR`, which sizes the globe and rim rasters).
     pub fn frame(&self, ms: f64, width: f32, height: f32, scale_factor: f32) -> Frame {
+        self.layers(ms, width, height, scale_factor).into_frame()
+    }
+
+    /// [`Self::frame`]'s ops in its three [`Layers`].
+    pub fn layers(&self, ms: f64, width: f32, height: f32, scale_factor: f32) -> Layers {
         let t = if ms.is_finite() { ms / 1000.0 } else { 0.0 };
-        let mut builder = FrameBuilder::new(width, height, MINI_SCENE_ZOOM);
-        self.rings.draw_bases(&mut builder);
+        let new_builder = || FrameBuilder::new(width, height, MINI_SCENE_ZOOM);
+        let mut bases = new_builder();
+        self.rings.draw_bases(&mut bases);
+        let mut builder = new_builder();
         self.rings.draw(&mut builder, t);
         let flare = earth::draw(&mut builder, t, f64::from(scale_factor), ImageId::Earth);
         let flare = Spark {
@@ -88,8 +131,16 @@ impl Scene {
             ray_length: Some(flare.ray_length),
         };
         light::draw_spark(&mut builder, &flare, ImageId::Light);
-        light::draw(&mut builder, t, ImageId::Light);
-        builder.finish()
+        let mut light = new_builder();
+        light::draw(&mut light, t, ImageId::Light);
+        let under_tint = builder.finish();
+        Layers {
+            width: under_tint.width,
+            height: under_tint.height,
+            bases: bases.finish().ops,
+            under_tint: under_tint.ops,
+            light: light.finish().ops,
+        }
     }
 }
 
@@ -190,6 +241,45 @@ mod tests {
         assert_eq!(globe(85_000.0, 1.0), (85, 67));
         assert_eq!(globe(10_000.0, 2.0), (85, 132));
         assert_eq!(globe(f64::NAN, 1.0), (0, 67));
+    }
+
+    #[test]
+    fn the_layers_split_the_frame_at_the_tint() {
+        let scene = Scene::new();
+        let layers = scene.layers(10_000.0, 288.0, 288.0, 1.0);
+        let (bases, under_tint, light) = (
+            layers.bases.len(),
+            layers.under_tint.len(),
+            layers.light.len(),
+        );
+        assert!(bases > 0 && under_tint > 0 && light > 0);
+        // Bases: the base fill only; under the tint: rings, then the
+        // Earth's four stamps (globe, rim, flare core and rays) last;
+        // light: the fan first.
+        assert!(
+            layers
+                .bases
+                .iter()
+                .all(|op| matches!(op, Op::Polygons { .. }))
+        );
+        let earth = &layers.under_tint[under_tint - 4..];
+        assert!(earth.iter().all(|op| matches!(op, Op::Stamp { .. })));
+        assert!(matches!(
+            layers.under_tint[under_tint - 5],
+            Op::Polyline { .. }
+        ));
+        assert!(matches!(
+            layers.light[0],
+            Op::Stamp {
+                image: ImageId::Light(LightImage::Fan { .. }),
+                ..
+            }
+        ));
+        let frame = layers.clone().into_frame();
+        assert_eq!(frame, scene.frame(10_000.0, 288.0, 288.0, 1.0));
+        assert_eq!(frame.ops.len(), bases + under_tint + light);
+        assert_eq!(frame.ops[..bases], layers.bases[..]);
+        assert_eq!(frame.ops[bases + under_tint..], layers.light[..]);
     }
 
     #[test]
