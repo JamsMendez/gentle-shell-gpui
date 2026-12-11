@@ -594,6 +594,35 @@ pub fn still_due(clock: StillClock) -> bool {
     }
 }
 
+/// How long a native Companion scene stays on screen at least, in
+/// milliseconds, before another takes its place.
+pub const SCENE_HOLD_MS: u64 = 1_000;
+
+/// What a native scene view does about the scene its agent wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneSwitch {
+    /// Keep the shown scene: it is the one wanted.
+    Keep,
+    /// Show the wanted scene now.
+    Now,
+    /// Keep the shown scene this many milliseconds more, then show the
+    /// one wanted by then.
+    Wait(u64),
+}
+
+/// Whether a native scene shown for `shown_ms` gives way now to the one
+/// wanted (`differs`: it isn't the shown one): a scene stays at least
+/// [`SCENE_HOLD_MS`]; a change asked for sooner waits out the rest.
+pub fn scene_switch(shown_ms: u64, differs: bool) -> SceneSwitch {
+    if !differs {
+        SceneSwitch::Keep
+    } else if shown_ms >= SCENE_HOLD_MS {
+        SceneSwitch::Now
+    } else {
+        SceneSwitch::Wait(SCENE_HOLD_MS - shown_ms)
+    }
+}
+
 /// Frames per second the native scenes paint at most by default
 /// ([`CompanionFps::Sixty`]).
 pub const RAPHAEL_FPS: f64 = 60.;
@@ -1487,6 +1516,19 @@ mod tests {
             ..at(STILL_EVERY_MS * 10)
         };
         assert!(!still_due(background), "no refresh in the background");
+    }
+
+    #[test]
+    fn a_scene_shows_at_least_a_second_before_another_takes_its_place() {
+        assert_eq!(SCENE_HOLD_MS, 1_000);
+        assert_eq!(scene_switch(0, true), SceneSwitch::Wait(1_000));
+        assert_eq!(scene_switch(300, true), SceneSwitch::Wait(700));
+        assert_eq!(scene_switch(999, true), SceneSwitch::Wait(1));
+        assert_eq!(scene_switch(1_000, true), SceneSwitch::Now);
+        assert_eq!(scene_switch(60_000, true), SceneSwitch::Now);
+        // The wanted scene is the shown one: nothing changes, held or not.
+        assert_eq!(scene_switch(0, false), SceneSwitch::Keep);
+        assert_eq!(scene_switch(5_000, false), SceneSwitch::Keep);
     }
 
     #[test]

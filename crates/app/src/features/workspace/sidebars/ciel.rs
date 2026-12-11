@@ -35,7 +35,11 @@
 //! place and size: the one `native_scene` picks for the scene above (Idle
 //! while the agent waits, Explorer while it only runs read-only tools,
 //! Raphael while the model reasons, Processing for the rest of its turn),
-//! a new view when it changes, the last one's images dropped. The web view
+//! a new view when it changes, the last one's images dropped. A scene
+//! stays at least `SCENE_HOLD_MS` (1 s; [`HeldScene`]): a change asked for
+//! sooner keeps the shown view, and a timer redraws when the hold ends so
+//! the scene wanted by then shows, the ones between skipped; alerts still
+//! apply at once. Each task panel pane's scene holds on its own. The web view
 //! has no Raphael page and shows Processing's for it (`Scene::page`). No web view and no still;
 //! the followed alert draws natively over the scene (`NativeView::set_alert`; a scene change
 //! keeps it, a new alert replaces it) and its sound plays natively
@@ -59,8 +63,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{
-    Alert, AlertChange, AlertSignals, BLOCK_PAD, Placement, Scene, StillClock, alert_change,
-    alert_ms, alert_script, block_room, block_side, sound_script, still_due,
+    Alert, AlertChange, AlertSignals, BLOCK_PAD, NativeScene, Placement, Scene, SceneSwitch,
+    StillClock, alert_change, alert_ms, alert_script, block_room, block_side, scene_switch,
+    sound_script, still_due,
 };
 use gpui_kit::{FocusHandle, RenderImage};
 
@@ -88,7 +93,7 @@ pub(in super::super) struct CielBlock {
     surface: Option<(Entity<WebSurface>, Scene)>,
     /// The native scene, while the block is drawn with `NATIVE_SCENES` on
     /// (in place of the page).
-    native: Option<NativeView>,
+    native: Option<HeldScene>,
     /// The room above the block as last laid out, on the side it was
     /// sought: the workspace list's area (left), the right sidebar's
     /// panel (right) or the task panel's cards (panel).
@@ -138,13 +143,60 @@ pub(in super::super) struct CielBlock {
 struct PanelScene {
     /// The session its place is lent to.
     session: Entity<SessionView>,
-    native: NativeView,
+    native: HeldScene,
     /// Its panel's cards area, its block and its composer, as laid out.
     room: Measured,
     block: Measured,
     composer: Measured,
     /// Its block's side this frame (at 100 %); `None` when it isn't drawn.
     side: Option<f32>,
+}
+
+/// A native scene on screen, held there at least `SCENE_HOLD_MS`
+/// (`gentle_core::ciel::scene_switch`).
+struct HeldScene {
+    view: NativeView,
+    /// When it started showing, on the executor's clock.
+    since: Instant,
+    /// Redraws the workspace when the hold ends, once a change waits for
+    /// it: at most one for the view.
+    wake: Option<Task<()>>,
+}
+
+impl HeldScene {
+    /// A new view of `scene`, showing from now.
+    fn new(scene: NativeScene, cx: &mut App) -> Self {
+        HeldScene {
+            view: NativeView::new(scene, cx),
+            since: cx.background_executor().now(),
+            wake: None,
+        }
+    }
+
+    /// Bring it to `wanted`: at once when it has shown the hold, the last
+    /// view's images dropped; sooner, it stays, and the hold's end redraws
+    /// so the scene wanted by then shows (the ones between never do).
+    fn follow(&mut self, wanted: NativeScene, window: &mut Window, cx: &mut Context<Workspace>) {
+        let now = cx.background_executor().now();
+        match scene_switch(ms_since(self.since, now), self.view.scene() != wanted) {
+            SceneSwitch::Keep => {}
+            SceneSwitch::Now => {
+                // Another scene: the last one's images leave the atlas.
+                self.view.release(window, cx);
+                *self = HeldScene::new(wanted, cx);
+            }
+            SceneSwitch::Wait(ms) => {
+                if self.wake.is_none() {
+                    self.wake = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(ms))
+                            .await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }));
+                }
+            }
+        }
+    }
 }
 
 /// Milliseconds from `then` to `now`.
@@ -267,7 +319,7 @@ impl Workspace {
         if (side.is_none() || !native)
             && let Some(scene) = self.ciel.native.take()
         {
-            scene.release(window, cx);
+            scene.view.release(window, cx);
         }
         if side.is_none() {
             self.lend_ciel_slot(target.filter(|_| listed), cx);
@@ -277,15 +329,9 @@ impl Workspace {
             // GPUI content: nothing to step aside from and no still. The
             // alert draws over the scene, and its sound plays here.
             let wanted = gentle_core::ciel::native_scene(self.active_ciel_scene());
-            if let Some(shown) = self.ciel.native.take_if(|shown| shown.scene() != wanted) {
-                // Another scene: the last one's images leave the atlas.
-                shown.release(window, cx);
-            }
-            let scene = self
-                .ciel
-                .native
-                .get_or_insert_with(|| NativeView::new(wanted, cx))
-                .clone();
+            let held = (self.ciel.native).get_or_insert_with(|| HeldScene::new(wanted, cx));
+            held.follow(wanted, window, cx);
+            let scene = held.view.clone();
             scene.set_alert(self.ciel.alert, Instant::now(), cx);
             if let Some(sound) = ciel_sound(alert, cx) {
                 crate::features::ciel::play_sound(sound, cx);
@@ -399,7 +445,7 @@ impl Workspace {
         for (id, session, scene, alert) in wanted {
             let panel = self.ciel.panels.entry(id).or_insert_with(|| PanelScene {
                 session: session.clone(),
-                native: NativeView::new(scene, cx),
+                native: HeldScene::new(scene, cx),
                 room: Measured::default(),
                 block: Measured::default(),
                 composer: Measured::default(),
@@ -412,12 +458,8 @@ impl Workspace {
                     .update(cx, |before, cx| before.set_ciel_slot(None, cx));
                 panel.session = session.clone();
             }
-            if panel.native.scene() != scene {
-                // Another scene: the last one's images leave the atlas.
-                panel.native.release(window, cx);
-                panel.native = NativeView::new(scene, cx);
-            }
-            panel.native.set_alert(alert, now, cx);
+            panel.native.follow(scene, window, cx);
+            panel.native.view.set_alert(alert, now, cx);
             panel.side = fit(panel.room.get(), panel.side, rem, Placement::Panel);
             if panel.side.is_none() {
                 panel.block.set(None);
@@ -426,7 +468,8 @@ impl Workspace {
                 room: panel.room.clone(),
                 block: panel.block.clone(),
                 composer: panel.composer.clone(),
-                shown: (panel.side).map(|side| (side, ScenePage::Native(panel.native.clone()))),
+                shown: (panel.side)
+                    .map(|side| (side, ScenePage::Native(panel.native.view.clone()))),
                 still: None,
                 concealed,
             };
@@ -444,7 +487,7 @@ impl Workspace {
 
     /// Take `panel`'s place back from its session and drop its images.
     fn drop_panel_scene(panel: PanelScene, window: &mut Window, cx: &mut Context<Self>) {
-        panel.native.release(window, cx);
+        panel.native.view.release(window, cx);
         panel
             .session
             .update(cx, |session, cx| session.set_ciel_slot(None, cx));
@@ -767,7 +810,7 @@ impl Workspace {
                         // Under what covers the page, in its place.
                         .children(still)
                         .children(surface)
-                        .children(self.ciel.native.clone()),
+                        .children(self.ciel.native.as_ref().map(|held| held.view.clone())),
                 )
                 .child(crate::features::ciel::name_caption(cx))
                 .into_any_element(),
@@ -800,7 +843,8 @@ impl Workspace {
 
     /// What the block shows, if anything: the native scene or the page.
     fn ciel_scene_page(&self) -> Option<ScenePage> {
-        self.ciel.native.clone().map(ScenePage::Native).or_else(|| {
+        let native = self.ciel.native.as_ref().map(|held| held.view.clone());
+        native.map(ScenePage::Native).or_else(|| {
             self.ciel
                 .surface
                 .as_ref()
@@ -817,9 +861,8 @@ impl Workspace {
     /// focused pane's own.
     #[cfg(test)]
     pub(in super::super) fn ciel_native(&self) -> Option<NativeView> {
-        self.ciel
-            .native
-            .clone()
+        (self.ciel.native.as_ref())
+            .map(|held| held.view.clone())
             .or_else(|| self.ciel_panel_native(self.focused_pane()?))
     }
 
@@ -829,7 +872,7 @@ impl Workspace {
         self.ciel
             .panels
             .get(&pane)
-            .map(|panel| panel.native.clone())
+            .map(|panel| panel.native.view.clone())
     }
 
     /// A still of the scene showing, as if it was just taken.
@@ -1796,7 +1839,9 @@ mod tests {
             assert!(!ws.has_ciel_still());
             let _ = crate::features::ciel::take_sounds_played_for_test(cx);
 
-            // Exploring: Explorer, in a view of its own.
+            // Exploring: Explorer, in a view of its own (each scene here has
+            // shown its second first).
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Explorer;
             ws.sync_ciel(true, false, window, cx);
             let exploring = ws.ciel_native().expect("the exploring scene");
@@ -1805,6 +1850,7 @@ mod tests {
             assert!(ws.ciel_page().is_none());
 
             // Reasoning: Raphael, in a view of its own.
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
             ws.sync_ciel(true, false, window, cx);
             let reasoning = ws.ciel_native().expect("the reasoning scene");
@@ -1813,6 +1859,7 @@ mod tests {
             assert!(ws.ciel_page().is_none());
 
             // Working: Processing, in a view of its own.
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
             ws.sync_ciel(true, false, window, cx);
             let working = ws.ciel_native().expect("the working scene");
@@ -1880,6 +1927,7 @@ mod tests {
 
             // Another scene: a new view, the same alert over it.
             let before = ws.ciel_native().unwrap();
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
             ws.sync_ciel(true, false, window, cx);
             let after = ws.ciel_native().unwrap();
@@ -1924,6 +1972,7 @@ mod tests {
 
         let pane = workspace.update_in(&mut cx, |ws, window, cx| {
             let pane = file_tab(ws, "a.txt", window, cx);
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
             cx.notify();
             pane
@@ -1942,6 +1991,7 @@ mod tests {
 
         // Waiting again: a new Idle view, and Raphael's images go.
         workspace.update(&mut cx, |ws, cx| {
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Idle;
             cx.notify();
         });
@@ -1956,6 +2006,7 @@ mod tests {
 
         // Exploring: the Explorer scene, and the new Idle's images go.
         workspace.update(&mut cx, |ws, cx| {
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Explorer;
             cx.notify();
         });
@@ -1973,6 +2024,7 @@ mod tests {
 
         // Working: Processing, and Explorer's images go.
         workspace.update(&mut cx, |ws, cx| {
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
             cx.notify();
         });
@@ -1990,6 +2042,7 @@ mod tests {
 
         // Reasoning again: Raphael, and Processing's images go.
         workspace.update(&mut cx, |ws, cx| {
+            hold_passes(ws);
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
             cx.notify();
         });
@@ -2065,6 +2118,7 @@ mod tests {
         let folder = Folder::new();
         let (workspace, mut cx, [(a, first), (b, second)]) = split_agents(cx, &folder);
         workspace.update(&mut cx, |ws, cx| {
+            hold_passes(ws);
             ws.panes.get_mut(&a).unwrap().scene = Scene::Explorer;
             ws.panes.get_mut(&b).unwrap().scene = Scene::Processing;
             cx.notify();
@@ -2166,5 +2220,159 @@ mod tests {
             assert!(ws.ciel_panel_native(a).is_none());
             assert!(ws.ciel_panel_native(b).is_none());
         });
+    }
+
+    /// Let the shown scenes' hold (`SCENE_HOLD_MS`) pass: the next scene
+    /// change applies at once.
+    /// (The shown scenes are made that much older: advancing the executor's
+    /// clock inside an update would run their wake-ups there.)
+    fn hold_passes(ws: &mut Workspace) {
+        let hold = std::time::Duration::from_millis(gentle_core::ciel::SCENE_HOLD_MS);
+        let panels = ws.ciel.panels.values_mut().map(|panel| &mut panel.native);
+        for held in ws.ciel.native.iter_mut().chain(panels) {
+            held.since = held.since.checked_sub(hold).expect("an earlier instant");
+        }
+    }
+
+    /// Let `ms` pass on the test clock (`SCENE_HOLD_MS` and the timers).
+    fn pass(ms: u64, cx: &mut VisualTestContext) {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(ms));
+    }
+
+    #[gpui::test]
+    fn a_scene_shows_at_least_a_second_then_jumps_to_the_latest(cx: &mut TestAppContext) {
+        use gentle_core::ciel::{NativeScene, SCENE_HOLD_MS};
+        use gentle_core::scenes::alert::AlertKind;
+        let folder = Folder::new();
+        let (workspace, mut cx) = drawn_as(cx, &folder, Placement::Left, true);
+        let pane = workspace.update_in(&mut cx, |ws, window, cx| file_tab(ws, "a.txt", window, cx));
+        redraw(&mut cx);
+        let idle = workspace.read_with(&cx, |ws, _| ws.ciel_native()).unwrap();
+        assert_eq!(idle.scene(), NativeScene::Idle);
+        let shown = |cx: &mut VisualTestContext| {
+            workspace
+                .read_with(cx, |ws, _| ws.ciel_native())
+                .expect("a scene")
+        };
+
+        // Within the second: Explorer, then Raphael; Idle stays.
+        pass(300, &mut cx);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Explorer;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        assert_eq!(shown(&mut cx).entity_id(), idle.entity_id(), "held");
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Raphael;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        assert_eq!(shown(&mut cx).entity_id(), idle.entity_id(), "held");
+
+        // An alert during the hold: over the held scene at once.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        let kind = workspace.read_with(&cx, |ws, cx| {
+            ws.ciel_native().and_then(|v| v.alert(cx)).map(|a| a.kind)
+        });
+        assert_eq!(kind, Some(AlertKind::Warning), "the alert is immediate");
+        assert_eq!(shown(&mut cx).entity_id(), idle.entity_id(), "still held");
+
+        // The second is up: a frame is asked for, and it shows the latest
+        // scene (Raphael), Explorer skipped.
+        let notified = Rc::new(std::cell::Cell::new(false));
+        cx.update(|_, cx| {
+            let notified = notified.clone();
+            cx.observe(&workspace, move |_, _| notified.set(true))
+                .detach()
+        });
+        pass(SCENE_HOLD_MS - 300, &mut cx);
+        cx.run_until_parked();
+        assert!(notified.get(), "the hold's end redraws");
+        redraw(&mut cx);
+        let raphael = shown(&mut cx);
+        assert_eq!(raphael.scene(), NativeScene::Raphael);
+        assert_ne!(raphael.entity_id(), idle.entity_id());
+        let kind = workspace.read_with(&cx, |ws, cx| {
+            ws.ciel_native().and_then(|v| v.alert(cx)).map(|a| a.kind)
+        });
+        assert_eq!(kind, Some(AlertKind::Warning), "the alert came along");
+
+        // Raphael has shown a second: the next change applies at once.
+        pass(SCENE_HOLD_MS, &mut cx);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        let working = shown(&mut cx);
+        assert_eq!(working.scene(), NativeScene::Processing, "at once");
+
+        // Away and back within the second: nothing changes after it.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Explorer;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        pass(SCENE_HOLD_MS, &mut cx);
+        redraw(&mut cx);
+        assert_eq!(shown(&mut cx).entity_id(), working.entity_id());
+    }
+
+    #[gpui::test]
+    fn each_split_agents_scene_holds_on_its_own(cx: &mut TestAppContext) {
+        use gentle_core::ciel::{NativeScene, SCENE_HOLD_MS};
+        let folder = Folder::new();
+        let (workspace, mut cx, [(a, _), (b, _)]) = split_agents(cx, &folder);
+        let scenes = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, _| {
+                [a, b].map(|id| ws.ciel_panel_native(id).expect("its scene"))
+            })
+        };
+        let [idle_a, idle_b] = scenes(&mut cx);
+        assert_eq!(idle_a.scene(), NativeScene::Idle);
+        assert_eq!(idle_b.scene(), NativeScene::Idle);
+
+        // A works within its first second: held.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&a).unwrap().scene = Scene::Explorer;
+            cx.notify();
+        });
+        redraw_more(&mut cx);
+        assert_eq!(scenes(&mut cx)[0].entity_id(), idle_a.entity_id(), "held");
+
+        // The second is up: A shows Explorer; B, untouched, keeps Idle.
+        pass(SCENE_HOLD_MS, &mut cx);
+        redraw_more(&mut cx);
+        let [explorer, still_b] = scenes(&mut cx);
+        assert_eq!(explorer.scene(), NativeScene::Explorer);
+        assert_eq!(still_b.entity_id(), idle_b.entity_id());
+
+        // Both change now: A's Explorer just showed and holds; B's Idle has
+        // shown more than a second and gives way at once.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&a).unwrap().scene = Scene::Processing;
+            ws.panes.get_mut(&b).unwrap().scene = Scene::Processing;
+            cx.notify();
+        });
+        redraw_more(&mut cx);
+        let [held_a, working_b] = scenes(&mut cx);
+        assert_eq!(held_a.entity_id(), explorer.entity_id(), "A holds");
+        assert_eq!(working_b.scene(), NativeScene::Processing, "B at once");
+
+        pass(SCENE_HOLD_MS, &mut cx);
+        cx.run_until_parked();
+        redraw_more(&mut cx);
+        assert_eq!(scenes(&mut cx)[0].scene(), NativeScene::Processing);
     }
 }
