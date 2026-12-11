@@ -295,8 +295,16 @@ impl Pane {
             failures: self.failures,
             waiting: self.needs_you,
         };
-        let sounds = gentle_core::ciel::alert_sounds(before, signals);
-        if sounds.contains(&Alert::Failed) {
+        let mut sounds = gentle_core::ciel::alert_sounds(before, signals);
+        if self
+            .ciel_alert(now)
+            .is_some_and(|(alert, _)| alert == Alert::Failed)
+        {
+            // Failing again while its failure shows (a retry loop): one
+            // sound per tab, not one per failure.
+            sounds.retain(|alert| *alert != Alert::Failed);
+        }
+        if signals.failures > before.failures {
             self.failed_at = Some(now);
         } else if signals.failures < before.failures {
             // A new conversation: the last one's failure is gone.

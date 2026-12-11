@@ -82,7 +82,7 @@ pub fn test(alert: Alert) -> TestOutcome {
 /// through it.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn play_file(path: &std::path::Path) {
-    sound::play(format!("file:{}", path.to_string_lossy()));
+    sound::play_now(format!("file:{}", path.to_string_lossy()));
 }
 
 /// Play the audio file at `path` once, after every sound queued before it,

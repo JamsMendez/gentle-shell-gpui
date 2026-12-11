@@ -999,6 +999,19 @@ mod tests {
             pane.follow_alerts(signals(pane), t0, cx);
             assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
 
+            // A tab failing again while its failure shows sounds once;
+            // once it played out, again.
+            let pane = ws.panes.get_mut(&hidden).unwrap();
+            let was = signals(pane);
+            pane.failures = 2;
+            pane.follow_alerts(was, t0 + Duration::from_secs(1), cx);
+            assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
+            let was = signals(pane);
+            pane.failures = 3;
+            pane.follow_alerts(was, t0 + Duration::from_secs(7), cx);
+            assert_eq!(take_sounds_queued_for_test(), ["failed.wav"]);
+            pane.failed_at = Some(t0);
+
             // Each pane shows its own agent's current state.
             assert_eq!(ws.panes[&hidden].ciel_alert(t0), Some((Alert::Failed, t0)));
             assert_eq!(ws.panes[&shown].ciel_alert(t0), Some((Alert::Warning, t0)));
@@ -1018,7 +1031,7 @@ mod tests {
             assert_eq!(super::ciel_sound(shows, cx), Some(Alert::Failed));
             let pane = ws.panes.get_mut(&hidden).unwrap();
             let was = signals(pane);
-            pane.failures = 2;
+            pane.failures = 4;
             pane.follow_alerts(was, later, cx);
             assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
             assert_eq!(

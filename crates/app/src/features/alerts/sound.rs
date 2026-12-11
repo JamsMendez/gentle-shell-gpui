@@ -15,8 +15,17 @@ const PLAYBACK_TIMEOUT: Duration = Duration::from_millis(11_000);
 /// One playback at a time, like Gentle Shell's shared playback reservation.
 static PLAYING: AtomicBool = AtomicBool::new(false);
 
+/// Play `sound` now; while another sound plays, after it ([`queue`]): a
+/// notification's sound and a Companion alert's for the same moment are
+/// both heard, one after the other.
 pub(super) fn play(sound: String) {
+    play_with(sound, queue);
+}
+
+/// Play `sound` now, or hand it to `later` while the player is busy.
+fn play_with(sound: String, later: impl FnOnce(String)) {
     let Some(_reservation) = reserve() else {
+        later(sound);
         return;
     };
     let _spawned = std::thread::Builder::new()
@@ -26,6 +35,11 @@ pub(super) fn play(sound: String) {
             drop(_reservation);
         });
     // A failed spawn drops the closure and its reservation.
+}
+
+/// Play `sound` now; skipped while another sound plays.
+pub(super) fn play_now(sound: String) {
+    play_with(sound, drop);
 }
 
 /// Test playback uses the same reservation, tone resolution and player as a
@@ -54,12 +68,19 @@ pub(super) fn queue(sound: String) {
     static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<String>>> =
         std::sync::OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
-        spawn_queue(|sound| {
+        let queue = spawn_queue(|sound| {
             let _ = play_reserved(sound, false);
-        })
+        });
+        if queue.is_none() {
+            eprintln!("gentle-shell-gpui: the alert sound queue could not start");
+        }
+        queue
     });
-    if let Some(queue) = queue {
-        let _ = queue.try_send(sound);
+    let Some(queue) = queue else {
+        return;
+    };
+    if queue.try_send(sound).is_err() {
+        eprintln!("gentle-shell-gpui: an alert sound was dropped: too many waiting");
     }
 }
 
@@ -85,9 +106,14 @@ fn spawn_queue(
                     }
                     std::thread::sleep(QUEUE_POLL);
                 };
-                if let Some(reservation) = reservation {
-                    play(&sound);
-                    drop(reservation);
+                match reservation {
+                    Some(reservation) => {
+                        play(&sound);
+                        drop(reservation);
+                    }
+                    None => eprintln!(
+                        "gentle-shell-gpui: an alert sound was dropped: the player stayed busy"
+                    ),
                 }
             }
         })
@@ -395,8 +421,8 @@ fn decode_player_output(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{Reservation, bounded_stderr, play_with, reserve, spawn_queue};
     use super::{WINDOWS_MEDIA_SCRIPT, WINDOWS_WAV_SCRIPT, windows_player_script};
-    use super::{bounded_stderr, reserve, spawn_queue};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -421,7 +447,7 @@ mod tests {
     fn queued_sounds_wait_for_the_player_and_play_in_order() {
         let played = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = played.clone();
-        let busy = reserve().expect("the player is free");
+        let busy = reserve_within(Duration::from_secs(3)).expect("the player is free");
         let queue = spawn_queue(move |sound| log.lock().unwrap().push(sound.to_string()))
             .expect("the queue starts");
         queue.try_send("failed.wav".into()).unwrap();
@@ -437,7 +463,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*played.lock().unwrap(), ["failed.wav", "warning.mp3"]);
-        assert!(reserve().is_some(), "each queued sound frees the player");
+        assert!(
+            reserve_within(Duration::from_secs(3)).is_some(),
+            "each queued sound frees the player"
+        );
+    }
+
+    /// The player's reservation, once free within `wait` (another test may
+    /// hold it a moment).
+    fn reserve_within(wait: Duration) -> Option<Reservation> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(reservation) = reserve() {
+                return Some(reservation);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_busy_player_hands_the_sound_to_the_queue() {
+        let busy = reserve_within(Duration::from_secs(3)).expect("the player is free");
+        let mut later = None;
+        play_with("builtin:needs-you".into(), |sound| later = Some(sound));
+        drop(busy);
+        assert_eq!(later.as_deref(), Some("builtin:needs-you"));
     }
 
     #[test]
