@@ -5,7 +5,8 @@
 //!
 //! Pieces: the overlay's themes, timeline and layout ([`overlay`]), the
 //! title and module glyph outlines ([`glyphs`]) and the see-through raster
-//! that lets the scene show inside the letters ([`see_through`]).
+//! that would let the scene show inside the letters ([`see_through`],
+//! left out for its cost: an empty placeholder).
 
 pub mod glyphs;
 pub mod overlay;

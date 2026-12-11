@@ -373,6 +373,14 @@ impl Alert {
             Alert::Warning => "warning",
         }
     }
+
+    /// The native overlay that shows it.
+    pub fn overlay_kind(self) -> crate::scenes::alert::AlertKind {
+        match self {
+            Alert::Failed => crate::scenes::alert::AlertKind::Failed,
+            Alert::Warning => crate::scenes::alert::AlertKind::Warning,
+        }
+    }
 }
 
 /// How long the page shows an alert, in milliseconds: a failure a few
@@ -1153,6 +1161,9 @@ mod tests {
         );
         assert_eq!(alert_ms(Alert::Failed), 5000);
         assert_eq!(alert_ms(Alert::Warning), 3_600_000);
+        use crate::scenes::alert::AlertKind;
+        assert_eq!(Alert::Failed.overlay_kind(), AlertKind::Failed);
+        assert_eq!(Alert::Warning.overlay_kind(), AlertKind::Warning);
     }
 
     #[test]

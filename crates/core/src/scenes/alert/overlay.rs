@@ -178,6 +178,91 @@ impl Shake {
         let min_d = width.min(height);
         (self.dx * min_d, self.dy * min_d)
     }
+
+    /// `frame` shaken: every position `translate(offset) scale(scale)`
+    /// about the frame's centre, radii, stroke widths and stamp sizes
+    /// scaled (the CSS transform on the scene's canvas).
+    pub fn apply<I>(&self, frame: &mut Frame<I>) {
+        let (dx, dy) = self.offset(f64::from(frame.width), f64::from(frame.height));
+        let (cx, cy) = (frame.width / 2.0, frame.height / 2.0);
+        let (dx, dy, s) = (dx as f32, dy as f32, self.scale as f32);
+        let at = |p: &mut Point| {
+            p.x = cx + (p.x - cx) * s + dx;
+            p.y = cy + (p.y - cy) * s + dy;
+        };
+        for op in &mut frame.ops {
+            match op {
+                Op::Circles { circles, .. } => {
+                    for circle in circles {
+                        at(&mut circle.centre);
+                        circle.radius *= s;
+                    }
+                }
+                Op::Polygons { polygons, .. } => {
+                    polygons.iter_mut().flatten().for_each(at);
+                }
+                Op::Polyline { width, points, .. } => {
+                    *width *= s;
+                    points.iter_mut().for_each(at);
+                }
+                Op::Segments {
+                    width, segments, ..
+                } => {
+                    *width *= s;
+                    for segment in segments {
+                        at(&mut segment.from);
+                        at(&mut segment.to);
+                    }
+                }
+                Op::Stamp {
+                    centre, half_size, ..
+                } => {
+                    at(centre);
+                    *half_size *= s;
+                }
+            }
+        }
+    }
+}
+
+/// The scene's clock under the alerts (`alertSceneMs`): the scene time is
+/// the clock's time less what every alert so far withheld
+/// ([`Overlay::scene_ms_withheld`]), so it stands still while a failure
+/// shakes and resumes where it stopped. An alert replaced while it shakes
+/// keeps what it withheld (the JS drops it, and the scene jumps).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SceneClock {
+    /// Withheld by the alerts before the current one.
+    withheld: f64,
+    /// The current alert and what it had withheld when it was set.
+    alert: Option<(Overlay, f64)>,
+}
+
+impl SceneClock {
+    /// The scene time at `ms` of the clock.
+    pub fn scene_ms(&self, ms: f64) -> f64 {
+        ms - self.withheld_at(ms)
+    }
+
+    /// Everything withheld by `ms`.
+    fn withheld_at(&self, ms: f64) -> f64 {
+        self.withheld
+            + self
+                .alert
+                .map_or(0.0, |(alert, from)| alert.scene_ms_withheld(ms) - from)
+    }
+
+    /// The alert showing from `ms` on (`None`: none). What the last one
+    /// withheld stays withheld; the new one withholds from `ms`.
+    pub fn set_alert(&mut self, alert: Option<Overlay>, ms: f64) {
+        self.withheld = self.withheld_at(ms);
+        self.alert = alert.map(|alert| (alert, alert.scene_ms_withheld(ms)));
+    }
+
+    /// The current alert.
+    pub fn alert(&self) -> Option<Overlay> {
+        self.alert.map(|(alert, _)| alert)
+    }
 }
 
 /// An axis-aligned rectangle in final pixels.
@@ -399,6 +484,7 @@ impl Overlay {
             alpha,
             &glyphs::title(self.kind),
             glyphs::module_text,
+            glyphs::MODULE_MIDDLE_Y,
         ))
     }
 
@@ -456,6 +542,7 @@ impl Layout {
         alpha: f64,
         title: &GlyphRun,
         module_text: impl Fn(&str) -> GlyphRun,
+        module_middle: f64,
     ) -> Self {
         let (w, h) = (width, height);
         let min_d = w.min(h);
@@ -535,7 +622,6 @@ impl Layout {
                     .chain((0..8).map(|i| bits[(offset + i) % bits.len()].to_string()))
                     .collect();
                 let run = module_text(&label);
-                let middle = ink_middle(&run);
                 let centre = (centre_x, y + box_h * 0.5);
                 for piece in &run.pieces {
                     text.push(
@@ -543,7 +629,9 @@ impl Layout {
                             .iter()
                             .map(|p| {
                                 let x = (p.0 - run.advance * 0.5) * digit_size;
-                                let y = (p.1 - middle) * digit_size;
+                                // `textBaseline = "middle"`: the em box's
+                                // middle at the box centre.
+                                let y = (p.1 - module_middle) * digit_size;
                                 (centre.0 + x * cos - y * sin, centre.1 + x * sin + y * cos)
                             })
                             .collect(),
@@ -709,19 +797,6 @@ fn stroke_rect(r: Rect, width: f64) -> [Rect; 4] {
     ]
 }
 
-/// The vertical centre of a run's ink in em (canvas `textBaseline =
-/// "middle"`, taken from the glyphs since the font metrics are not ported).
-fn ink_middle(run: &GlyphRun) -> f64 {
-    let (lo, hi) = run
-        .pieces
-        .iter()
-        .flatten()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-            (lo.min(p.1), hi.max(p.1))
-        });
-    if lo.is_finite() { (lo + hi) / 2.0 } else { 0.0 }
-}
-
 fn clip_rect(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
@@ -843,6 +918,11 @@ mod tests {
         }
     }
 
+    /// The test monospace face's em box: 0.8 em above the baseline, 0.2
+    /// below, so `textBaseline = "middle"` sits 0.3 em above the baseline
+    /// (not at its ink's middle, 0.35 em).
+    const TEST_MONO_MIDDLE: f64 = -0.3;
+
     /// A test monospace face: 0.6 em per character, one 0.7 em block each.
     fn test_mono(text: &str) -> GlyphRun {
         GlyphRun {
@@ -870,6 +950,7 @@ mod tests {
             1.0,
             &test_title(),
             test_mono,
+            TEST_MONO_MIDDLE,
         )
     }
 
@@ -1110,6 +1191,170 @@ mod tests {
     }
 
     #[test]
+    fn module_text_centres_its_em_box_as_text_baseline_middle() {
+        // `drawFailureModules`' first box (left column, rotate(-90deg)),
+        // the mock face's ink 0..0.7 em above a baseline put 0.3 em under
+        // the anchor (node): 4.6915..8.3556 across, not the ink-centred
+        // 4.9532..8.6173.
+        let l = layout(AlertKind::Failed, 288.0, 288.0, AlertScene::Idle, 7);
+        let first: Vec<&ScenePoint> = l.module_text[..12].iter().flatten().collect();
+        let left = first.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let right = first.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        close(left, 4.691504761904762);
+        close(right, 8.355611428571429);
+        // The real face: the em box's middle (`MODULE_MIDDLE_Y`) on the
+        // box's centre line, so the ink sits where Edge drew it.
+        let overlay = Overlay::new(AlertKind::Failed, 0.0, 5000.0);
+        let real = overlay
+            .layout(2000.0, 288.0, 288.0, AlertScene::Idle)
+            .unwrap();
+        let centre_x = real.boxes[0].x + real.boxes[0].w / 2.0;
+        let run = glyphs::module_text("00:7 01000101");
+        let ink_low = run.pieces.iter().flatten().map(|p| p.1).fold(0.0, f64::max);
+        let left = real.module_text[..run.pieces.len()]
+            .iter()
+            .flatten()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        close(
+            left,
+            centre_x + (ink_low - glyphs::MODULE_MIDDLE_Y) * real.digit_size,
+        );
+    }
+
+    #[test]
+    fn the_shake_moves_and_scales_every_op_about_the_centre() {
+        use crate::scenes::kit::frame::{Circle, Segment};
+        let at = |x, y| Point { x, y };
+        let mut frame: Frame<u8> = Frame {
+            width: 200.0,
+            height: 100.0,
+            ops: vec![
+                Op::Circles {
+                    color: MODULE_FILL,
+                    circles: vec![Circle {
+                        centre: at(100.0, 50.0),
+                        radius: 10.0,
+                        alpha: 1.0,
+                    }],
+                },
+                Op::Polygons {
+                    color: MODULE_FILL,
+                    alpha: 1.0,
+                    polygons: vec![vec![at(0.0, 0.0), at(200.0, 100.0), at(0.0, 100.0)]],
+                },
+                Op::Polyline {
+                    color: MODULE_FILL,
+                    alpha: 1.0,
+                    width: 2.0,
+                    closed: false,
+                    points: vec![at(150.0, 50.0)],
+                },
+                Op::Segments {
+                    color: MODULE_FILL,
+                    width: 1.0,
+                    segments: vec![Segment {
+                        from: at(100.0, 0.0),
+                        to: at(100.0, 100.0),
+                        alpha: 1.0,
+                        round_from: false,
+                        round_to: false,
+                    }],
+                },
+                Op::Stamp {
+                    image: 3,
+                    centre: at(50.0, 50.0),
+                    half_size: 20.0,
+                    alpha: 0.5,
+                },
+            ],
+        };
+        // dx 0.1 minD = 10 px, dy -0.04 minD = -4 px.
+        Shake {
+            dx: 0.1,
+            dy: -0.04,
+            scale: 1.5,
+        }
+        .apply(&mut frame);
+        let near = |p: Point, x: f32, y: f32| {
+            assert!((p.x - x).abs() < 1e-4 && (p.y - y).abs() < 1e-4, "{p:?}");
+        };
+        let [
+            Op::Circles { circles, .. },
+            Op::Polygons { polygons, .. },
+            Op::Polyline { width, points, .. },
+            Op::Segments {
+                width: line,
+                segments,
+                ..
+            },
+            Op::Stamp {
+                centre, half_size, ..
+            },
+        ] = frame.ops.as_slice()
+        else {
+            panic!("{:?}", frame.ops)
+        };
+        near(circles[0].centre, 110.0, 46.0);
+        assert_eq!(circles[0].radius, 15.0);
+        near(polygons[0][0], -40.0, -29.0);
+        near(polygons[0][1], 260.0, 121.0);
+        near(points[0], 185.0, 46.0);
+        assert_eq!((*width, *line), (3.0, 1.5));
+        near(segments[0].from, 110.0, -29.0);
+        near(segments[0].to, 110.0, 121.0);
+        near(*centre, 35.0, 46.0);
+        assert_eq!(*half_size, 30.0);
+    }
+
+    #[test]
+    fn the_scene_clock_stands_still_while_a_failure_shakes() {
+        let mut clock = SceneClock::default();
+        close(clock.scene_ms(500.0), 500.0);
+        let failed = Overlay::new(AlertKind::Failed, 1000.0, 5000.0);
+        clock.set_alert(Some(failed), 1000.0);
+        assert_eq!(clock.alert(), Some(failed));
+        close(clock.scene_ms(1000.0), 1000.0);
+        close(clock.scene_ms(1200.0), 1000.0);
+        // Resumes where it stopped: no jump.
+        close(clock.scene_ms(1230.0), 1000.0);
+        close(clock.scene_ms(1240.0), 1010.0);
+        // Hidden: what it withheld stays withheld.
+        clock.set_alert(None, 3000.0);
+        close(clock.scene_ms(3000.0), 2770.0);
+        // A warning withholds nothing.
+        clock.set_alert(
+            Some(Overlay::new(AlertKind::Warning, 4000.0, 3_600_000.0)),
+            4000.0,
+        );
+        close(clock.scene_ms(4500.0), 4270.0);
+        // A failure replaced mid-shake keeps its 100 ms, then the new one
+        // stands still from its start.
+        clock.set_alert(
+            Some(Overlay::new(AlertKind::Failed, 5000.0, 5000.0)),
+            5000.0,
+        );
+        clock.set_alert(
+            Some(Overlay::new(AlertKind::Failed, 5100.0, 5000.0)),
+            5100.0,
+        );
+        close(clock.scene_ms(5100.0), 4770.0);
+        close(clock.scene_ms(5330.0), 4770.0);
+        close(clock.scene_ms(5400.0), 4840.0);
+    }
+
+    #[test]
+    fn a_clock_that_joins_a_shake_midway_stands_still_from_then() {
+        // A scene view made 100 ms into the shake (another scene).
+        let failed = Overlay::new(AlertKind::Failed, -100.0, 5000.0);
+        let mut clock = SceneClock::default();
+        clock.set_alert(Some(failed), 0.0);
+        close(clock.scene_ms(0.0), 0.0);
+        close(clock.scene_ms(130.0), 0.0);
+        close(clock.scene_ms(200.0), 70.0);
+    }
+
+    #[test]
     fn wash_is_the_tile_minus_the_rails() {
         let l = layout(AlertKind::Warning, 288.0, 288.0, AlertScene::Idle, 0);
         assert_eq!(l.wash.len(), 9);
@@ -1184,6 +1429,7 @@ mod tests {
             0.7046874999999999,
             &test_title(),
             test_mono,
+            TEST_MONO_MIDDLE,
         );
         let mut ops: Ops = Vec::new();
         revealing.paint_under_see_through(&mut ops);
