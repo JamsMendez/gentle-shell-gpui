@@ -28,11 +28,12 @@
 //! ([`Layout::structure_px`]). The clock ([`Clock`]) is Raphael's ping-pong
 //! progress plus the octagon pulse.
 //!
-//! Each piece lives in one file, written by one task: [`nebula`] (T16),
-//! [`bands`] (T17), [`sphere`] (T18), [`centre`] (T19); the assembly, the
-//! seeded data held across frames and the app painter come with T20. The
-//! images every piece stamps are fixed here ([`ImageId`]), and [`bake`]
-//! dispatches to each file's bake function.
+//! Each piece lives in one file: [`nebula`], [`bands`], [`sphere`],
+//! [`centre`]. [`Scene`] holds the seeded data built once (the sphere's
+//! pieces, the orbit blocks' phases, the rays) and assembles a frame
+//! ([`Scene::frame`]) in the order above. The images every piece stamps
+//! are fixed here ([`ImageId`]), and [`bake`] dispatches to each file's
+//! bake function.
 //!
 //! Shared with Raphael (same JS): the glowing lines
 //! ([`kit::glow`](crate::scenes::kit::glow), in [`Layout::glow_style`]),
@@ -49,6 +50,9 @@ pub mod bands;
 pub mod centre;
 pub mod nebula;
 pub mod sphere;
+
+use centre::Centre;
+use sphere::SegmentedSphere;
 
 use crate::scenes::kit::frame::{Rgb, ScenePoint};
 use crate::scenes::kit::glow::GlowStyle;
@@ -347,6 +351,48 @@ pub enum ImageId {
     SceneBase,
 }
 
+/// The Processing mini scene: its seeded data, built once, and the frame
+/// at any time and size ([`Scene::frame`]).
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    sphere: SegmentedSphere,
+    centre: Centre,
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The display list at `ms` milliseconds of scene time for a `width x
+    /// height` logical-pixel frame (`main.js:110 render`, mini). The
+    /// `scale_factor` sizes nothing: the nebula's buffer follows the CSS
+    /// size (`NEBULA_DPR_CAP`), as Raphael's does.
+    pub fn frame(&self, ms: f64, width: f32, height: f32, _scale_factor: f32) -> Frame {
+        let ms = if ms.is_finite() { ms } else { 0.0 };
+        let layout = Layout::new(width, height);
+        let clock = Clock::at(ms);
+        let mut builder = FrameBuilder::new(width, height, MINI_SCENE_ZOOM);
+        // The nebula is its own canvas under the scene; the base disc is
+        // drawn last with `destination-over`, so it lands under the scene
+        // and over the nebula. Both in final pixels, unfaded.
+        nebula::draw(&mut builder, ms);
+        self.centre.draw_base(&mut builder, &layout);
+        self.sphere.draw(&mut builder, &layout, clock.progress);
+        bands::draw_back(&mut builder, &layout, clock.progress);
+        self.centre
+            .draw_orbit_blocks(&mut builder, &layout, clock.phase);
+        self.centre
+            .draw_octagon(&mut builder, &layout, clock.progress, clock.pulse);
+        self.centre
+            .draw_tetrahedron(&mut builder, &layout, clock.progress);
+        bands::draw_front(&mut builder, &layout, clock.progress);
+        self.centre.draw_rays(&mut builder, &layout, clock.phase);
+        self.centre.draw_core(&mut builder, &layout, clock.phase);
+        builder.finish()
+    }
+}
+
 /// The bitmap of `image`, as its variant documents. Pure and thread-safe:
 /// the app may call it off the UI thread.
 pub fn bake(image: &ImageId) -> Bitmap {
@@ -423,6 +469,123 @@ mod tests {
         close(clock.progress, 0.41152259999999996);
         close(clock.phase, 2.5856727538923416);
         close(clock.pulse, octagon_pulse(12345.678));
+    }
+
+    /// Each piece drawn alone, in `main.js`'s order.
+    fn pieces(ms: f64, width: f32, height: f32) -> Vec<Vec<Op>> {
+        let (sphere, centre) = (SegmentedSphere::new(), Centre::new());
+        let layout = Layout::new(width, height);
+        let clock = Clock::at(ms);
+        let piece = |draw: &dyn Fn(&mut FrameBuilder)| {
+            let mut builder = FrameBuilder::new(width, height, MINI_SCENE_ZOOM);
+            draw(&mut builder);
+            builder.finish().ops
+        };
+        let (p, phase) = (clock.progress, clock.phase);
+        vec![
+            piece(&|b| nebula::draw(b, ms)),
+            piece(&|b| centre.draw_base(b, &layout)),
+            piece(&|b| sphere.draw(b, &layout, p)),
+            piece(&|b| bands::draw_back(b, &layout, p)),
+            piece(&|b| centre.draw_orbit_blocks(b, &layout, phase)),
+            piece(&|b| centre.draw_octagon(b, &layout, p, clock.pulse)),
+            piece(&|b| centre.draw_tetrahedron(b, &layout, p)),
+            piece(&|b| bands::draw_front(b, &layout, p)),
+            piece(&|b| centre.draw_rays(b, &layout, phase)),
+            piece(&|b| centre.draw_core(b, &layout, phase)),
+        ]
+    }
+
+    #[test]
+    fn a_frame_paints_the_pieces_in_main_js_order() {
+        let scene = Scene::new();
+        for (ms, width, height) in [(12_345.678, 288.0, 288.0), (500.0, 320.0, 200.0)] {
+            let frame = scene.frame(ms, width, height, 1.0);
+            assert_eq!((frame.width, frame.height), (width, height));
+            let pieces = pieces(ms, width, height);
+            assert!(pieces.iter().all(|ops| !ops.is_empty()), "{ms}");
+            assert_eq!(frame.ops, pieces.concat(), "{ms} {width}x{height}");
+        }
+    }
+
+    /// A stamp's index, image, centre, half size and alpha.
+    type StampAt = (usize, ImageId, (f32, f32), f32, f32);
+
+    #[test]
+    fn a_frame_starts_with_the_nebula_and_the_base_and_ends_with_the_core() {
+        let frame = Scene::new().frame(12_345.678, 288.0, 288.0, 2.0);
+        let stamps: Vec<StampAt> = frame
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(at, op)| match op {
+                Op::Stamp {
+                    image,
+                    centre,
+                    half_size,
+                    alpha,
+                } => Some((at, *image, (centre.x, centre.y), *half_size, *alpha)),
+                _ => None,
+            })
+            .collect();
+        let last = frame.ops.len() - 1;
+        // Nebula: 123 steps of 100 ms, 0.45 of 288 px, on the frame
+        // centre; base disc: on the scene centre `(0.505 W, 0.515 H)`,
+        // `0.40 * 288` wide. Both unfaded.
+        assert_eq!(
+            stamps[..2],
+            [
+                (
+                    0,
+                    ImageId::Nebula {
+                        step: 123,
+                        side_px: 130
+                    },
+                    (144.0, 144.0),
+                    144.0,
+                    1.0
+                ),
+                (1, ImageId::SceneBase, (145.44, 148.32), 115.2, 1.0),
+            ]
+        );
+        // The core's glow and disc glow, then the disc: the last ops.
+        assert_eq!(stamps.len(), 4);
+        assert_eq!(
+            (stamps[2].0, stamps[2].1, stamps[2].2),
+            (last - 2, ImageId::CoreGlow, (145.44, 148.32))
+        );
+        assert_eq!(stamps[3].0, last - 1);
+        assert!(matches!(stamps[3].1, ImageId::CoreDiscGlow { .. }));
+        let Op::Circles { color, circles } = &frame.ops[last] else {
+            panic!("{:?}", frame.ops[last]);
+        };
+        assert_eq!(*color, Rgb::new(255, 255, 245));
+        assert_eq!(circles.len(), 1);
+        assert_eq!((circles[0].centre.x, circles[0].centre.y), (145.44, 148.32));
+        // About 180 ops a frame, the sphere's most of them.
+        assert_eq!(frame.ops.len(), OPS_AT_12345_MS);
+    }
+
+    /// The ops of a 288 px frame at 12 345.678 ms.
+    const OPS_AT_12345_MS: usize = 178;
+
+    #[test]
+    fn the_clock_runs_the_pieces_and_bad_times_draw_time_zero() {
+        let scene = Scene::new();
+        assert_eq!(
+            scene.frame(f64::NAN, 288.0, 288.0, 1.0),
+            scene.frame(0.0, 288.0, 288.0, 1.0)
+        );
+        assert_ne!(
+            scene.frame(0.0, 288.0, 288.0, 1.0),
+            scene.frame(1_000.0, 288.0, 288.0, 1.0)
+        );
+        // The scale factor sizes nothing.
+        assert_eq!(
+            scene.frame(1_000.0, 288.0, 288.0, 1.0),
+            scene.frame(1_000.0, 288.0, 288.0, 2.5)
+        );
+        assert!(scene.frame(1_000.0, 0.0, 0.0, 1.0).ops.is_empty());
     }
 
     #[test]
