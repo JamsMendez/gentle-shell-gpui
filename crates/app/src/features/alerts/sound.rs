@@ -108,7 +108,9 @@ fn sound_path(sound: &str) -> Result<std::path::PathBuf, SoundPathError> {
 
 /// Gentle Shell's players: `afplay` on macOS, the first of
 /// `paplay`/`pw-play`/`aplay` on Linux (nothing found: silent), and on Windows
-/// the fixed system PowerShell playing WAV through .NET `SoundPlayer`, hidden.
+/// the fixed system PowerShell, hidden: WAV through .NET `SoundPlayer` (as
+/// Gentle Shell does) and anything else (an imported MP3 or OGG) through
+/// WPF's `MediaPlayer`, which `SoundPlayer` cannot decode.
 #[cfg(target_os = "macos")]
 fn player_command(path: &Path) -> Option<std::process::Command> {
     let mut command = pi_rpc::command("/usr/bin/afplay");
@@ -129,10 +131,45 @@ fn player_command(path: &Path) -> Option<std::process::Command> {
             "-WindowStyle",
             "Hidden",
             "-Command",
-            "(New-Object System.Media.SoundPlayer $env:GENTLE_ALERT_SOUND).PlaySync()",
+            windows_player_script(path),
         ])
         .env("GENTLE_ALERT_SOUND", path);
     Some(command)
+}
+
+/// `SoundPlayer` plays WAV synchronously.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_WAV_SCRIPT: &str =
+    "(New-Object System.Media.SoundPlayer $env:GENTLE_ALERT_SOUND).PlaySync()";
+
+/// `MediaPlayer` plays asynchronously, so the script waits for the file's
+/// length to load (at most 3 s), plays it and sleeps through it (at most
+/// 10 s, under [`PLAYBACK_TIMEOUT`]; 3 s when the length never loads).
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_MEDIA_SCRIPT: &str = "Add-Type -AssemblyName PresentationCore; \
+    $p = New-Object System.Windows.Media.MediaPlayer; \
+    $p.Open([Uri]$env:GENTLE_ALERT_SOUND); \
+    $t = 0; \
+    while (-not $p.NaturalDuration.HasTimeSpan -and $t -lt 30) { Start-Sleep -Milliseconds 100; $t++ }; \
+    $p.Play(); \
+    $ms = 3000; \
+    if ($p.NaturalDuration.HasTimeSpan) { $ms = [Math]::Min(10000, [int]$p.NaturalDuration.TimeSpan.TotalMilliseconds) }; \
+    Start-Sleep -Milliseconds ($ms + 200); \
+    $p.Close()";
+
+/// The PowerShell script that plays `path` on Windows: WAV (any case) through
+/// `SoundPlayer`, every other file through `MediaPlayer`.
+#[cfg(any(target_os = "windows", test))]
+fn windows_player_script(path: &Path) -> &'static str {
+    let wav = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if wav {
+        WINDOWS_WAV_SCRIPT
+    } else {
+        WINDOWS_MEDIA_SCRIPT
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -300,6 +337,24 @@ fn decode_player_output(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::bounded_stderr;
+    use super::{WINDOWS_MEDIA_SCRIPT, WINDOWS_WAV_SCRIPT, windows_player_script};
+    use std::path::Path;
+
+    #[test]
+    fn windows_plays_wav_with_sound_player_and_the_rest_with_media_player() {
+        for wav in ["C:\\s\\failed.wav", "C:\\s\\failed.WAV", "/tmp/tone.wav"] {
+            assert_eq!(windows_player_script(Path::new(wav)), WINDOWS_WAV_SCRIPT);
+        }
+        for other in ["C:\\s\\failed.mp3", "C:\\s\\warning.ogg", "C:\\s\\noext"] {
+            assert_eq!(
+                windows_player_script(Path::new(other)),
+                WINDOWS_MEDIA_SCRIPT
+            );
+        }
+        // The path only ever travels in the environment, never in the script.
+        assert!(WINDOWS_MEDIA_SCRIPT.contains("$env:GENTLE_ALERT_SOUND"));
+        assert!(WINDOWS_MEDIA_SCRIPT.contains("[Math]::Min(10000"));
+    }
 
     #[test]
     fn stderr_keeps_the_first_line_and_drains_the_pipe() {
