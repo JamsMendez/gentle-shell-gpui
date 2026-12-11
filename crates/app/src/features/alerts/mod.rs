@@ -76,6 +76,15 @@ pub fn test(alert: Alert) -> TestOutcome {
     }
 }
 
+/// Play the audio file at `path` once, on the same player as the alerts
+/// (one sound at a time: skipped while another plays; a file the player
+/// can't play stays silent). The Companion's imported alert sounds play
+/// through it.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn play_file(path: &std::path::Path) {
+    sound::play(format!("file:{}", path.to_string_lossy()));
+}
+
 /// Context-usage threshold (percent). Gentle Shell fixes it in
 /// `lib/context-threshold.ts`; notifications.json has no key for it.
 pub fn context_threshold(_cx: &gpui_kit::App) -> f64 {

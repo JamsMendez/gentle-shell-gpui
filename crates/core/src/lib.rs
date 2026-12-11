@@ -57,6 +57,7 @@ pub mod quit;
 pub mod remote_host;
 pub mod remote_machines;
 pub mod remote_path;
+pub mod scenes;
 pub mod screen;
 pub mod scroll;
 pub mod session_stats;

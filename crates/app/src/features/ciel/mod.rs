@@ -16,13 +16,31 @@
 //! picked in Configuration is copied into `ciel-sounds/` next to the app's
 //! `settings.json` (`failed.<ext>`, `warning.<ext>`), its name saved there
 //! (`cielFailedSound`, `cielWarningSound`), and served on the scene origin
-//! (`sounds/<kind>`), where the page plays it.
+//! (`sounds/<kind>`), where the page plays it; with the native scenes the
+//! app plays the file itself ([`play_sound`], through the alert player of
+//! `features::alerts`, which on Windows plays WAV only).
 //!
 //! The page's native view draws above GPUI, so it steps aside while
 //! something covers it; in its place the block draws the scene's still
 //! ([`still_layer`]), a picture of the page taken while it showed
 //! ([`decode_still`]), so a dialog, a menu or a tooltip draws over the
 //! scene instead of over an empty block.
+//!
+//! While [`ciel::NATIVE_SCENES`] is on (as it ships now), the block
+//! paints a native scene instead ([`NativeView`], drawn by [`painter`]):
+//! Idle ([`idle`]) while the agent waits, Explorer ([`explorer`]) while it
+//! only runs read-only tools, Raphael ([`raphael`]) while the model
+//! reasons (a thinking block streams), Processing ([`processing`]) for the
+//! rest of its turn ([`ciel::native_scene`]); no page and no still. The
+//! alert overlay draws natively over whichever scene shows
+//! ([`NativeView::set_alert`]) and its imported sound plays natively
+//! ([`play_sound`]). The pages above stay, unused, for when it is off.
+
+pub mod explorer;
+pub mod idle;
+pub mod painter;
+pub mod processing;
+pub mod raphael;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -31,12 +49,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, Global, ImageSource,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, RenderImage,
-    Styled as _, Window, WindowId, canvas, div, img, rems,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, EntityId, Global,
+    ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    RenderImage, StyleRefinement, Styled as _, Window, WindowId, canvas, div, img, rems,
 };
 
 use crate::features::browser::WebSurface;
@@ -45,6 +64,183 @@ use crate::shared::{language, themes, ui};
 /// Bounds measured during a frame's prepaint, read when it paints or when
 /// the next frame is laid out.
 pub type Measured = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// A native scene's view ([`ciel::NATIVE_SCENES`]).
+#[derive(Clone)]
+pub enum NativeView {
+    Raphael(Entity<raphael::RaphaelView>),
+    Idle(Entity<idle::IdleView>),
+    Explorer(Entity<explorer::ExplorerView>),
+    Processing(Entity<processing::ProcessingView>),
+}
+
+impl NativeView {
+    /// A new view of `scene`, its clock starting now.
+    pub fn new(scene: ciel::NativeScene, cx: &mut App) -> Self {
+        match scene {
+            ciel::NativeScene::Raphael => {
+                NativeView::Raphael(cx.new(|_| raphael::RaphaelView::new()))
+            }
+            ciel::NativeScene::Idle => NativeView::Idle(cx.new(|_| idle::IdleView::new())),
+            ciel::NativeScene::Explorer => {
+                NativeView::Explorer(cx.new(|_| explorer::ExplorerView::new()))
+            }
+            ciel::NativeScene::Processing => {
+                NativeView::Processing(cx.new(|_| processing::ProcessingView::new()))
+            }
+        }
+    }
+
+    /// The scene it paints.
+    pub fn scene(&self) -> ciel::NativeScene {
+        match self {
+            NativeView::Raphael(_) => ciel::NativeScene::Raphael,
+            NativeView::Idle(_) => ciel::NativeScene::Idle,
+            NativeView::Explorer(_) => ciel::NativeScene::Explorer,
+            NativeView::Processing(_) => ciel::NativeScene::Processing,
+        }
+    }
+
+    pub fn entity_id(&self) -> EntityId {
+        match self {
+            NativeView::Raphael(view) => view.entity_id(),
+            NativeView::Idle(view) => view.entity_id(),
+            NativeView::Explorer(view) => view.entity_id(),
+            NativeView::Processing(view) => view.entity_id(),
+        }
+    }
+
+    /// Drop its images from GPUI's atlas: it goes (hidden, or another
+    /// scene shows).
+    pub fn release(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            NativeView::Raphael(view) => view.update(cx, |view, _| view.release(window)),
+            NativeView::Idle(view) => view.update(cx, |view, _| view.release(window)),
+            NativeView::Explorer(view) => view.update(cx, |view, _| view.release(window)),
+            NativeView::Processing(view) => view.update(cx, |view, _| view.release(window)),
+        }
+    }
+
+    /// Draw `alert` (started at its instant) over the scene from `now` on;
+    /// `None`: no alert. The same alert again changes nothing.
+    pub fn set_alert(&self, alert: Option<(ciel::Alert, Instant)>, now: Instant, cx: &mut App) {
+        let alert = alert.map(|(alert, started)| painter::SceneAlert {
+            kind: alert.overlay_kind(),
+            started,
+            duration: Duration::from_millis(ciel::alert_ms(alert)),
+        });
+        match self {
+            NativeView::Raphael(view) => view.update(cx, |view, cx| view.set_alert(alert, now, cx)),
+            NativeView::Idle(view) => view.update(cx, |view, cx| view.set_alert(alert, now, cx)),
+            NativeView::Explorer(view) => {
+                view.update(cx, |view, cx| view.set_alert(alert, now, cx))
+            }
+            NativeView::Processing(view) => {
+                view.update(cx, |view, cx| view.set_alert(alert, now, cx))
+            }
+        }
+    }
+
+    /// The alert it draws, for a test.
+    #[cfg(test)]
+    pub fn alert(&self, cx: &App) -> Option<painter::SceneAlert> {
+        match self {
+            NativeView::Raphael(view) => view.read(cx).alert(),
+            NativeView::Idle(view) => view.read(cx).alert(),
+            NativeView::Explorer(view) => view.read(cx).alert(),
+            NativeView::Processing(view) => view.read(cx).alert(),
+        }
+    }
+
+    /// The images it holds in GPUI's atlas.
+    #[cfg(test)]
+    pub fn images_held(&self, cx: &App) -> usize {
+        match self {
+            NativeView::Raphael(view) => view.read(cx).images_held(),
+            NativeView::Idle(view) => view.read(cx).images_held(),
+            NativeView::Explorer(view) => view.read(cx).images_held(),
+            NativeView::Processing(view) => view.read(cx).images_held(),
+        }
+    }
+
+    fn view(self) -> AnyView {
+        match self {
+            NativeView::Raphael(view) => view.into(),
+            NativeView::Idle(view) => view.into(),
+            NativeView::Explorer(view) => view.into(),
+            NativeView::Processing(view) => view.into(),
+        }
+    }
+}
+
+impl IntoElement for NativeView {
+    type Element = AnyElement;
+
+    fn into_element(self) -> AnyElement {
+        match self {
+            NativeView::Raphael(view) => view.into_any_element(),
+            NativeView::Idle(view) => view.into_any_element(),
+            NativeView::Explorer(view) => view.into_any_element(),
+            NativeView::Processing(view) => view.into_any_element(),
+        }
+    }
+}
+
+/// What the block shows: the scene's page in a web view, or a native
+/// scene ([`ciel::NATIVE_SCENES`]).
+#[derive(Clone)]
+pub enum ScenePage {
+    Web(Entity<WebSurface>),
+    Native(NativeView),
+}
+
+impl ScenePage {
+    pub fn entity_id(&self) -> EntityId {
+        match self {
+            ScenePage::Web(page) => page.entity_id(),
+            ScenePage::Native(scene) => scene.entity_id(),
+        }
+    }
+}
+
+impl IntoElement for ScenePage {
+    type Element = AnyElement;
+
+    fn into_element(self) -> AnyElement {
+        match self {
+            ScenePage::Web(page) => page.into_any_element(),
+            // Cached: the window's other redraws reuse its last frame, so
+            // it only draws anew when it asks to (or the window refreshes).
+            ScenePage::Native(scene) => scene
+                .view()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+        }
+    }
+}
+
+/// The block paints the native scenes: [`ciel::NATIVE_SCENES`] (a test
+/// may choose either, [`set_native_scenes_for_test`]).
+pub fn native_scenes(cx: &App) -> bool {
+    #[cfg(test)]
+    if let Some(choice) = cx.try_global::<NativeScenesForTest>() {
+        return choice.0;
+    }
+    let _ = cx;
+    ciel::NATIVE_SCENES
+}
+
+#[cfg(test)]
+struct NativeScenesForTest(bool);
+
+#[cfg(test)]
+impl Global for NativeScenesForTest {}
+
+/// The scenes a test runs with: the native scenes or the web pages.
+#[cfg(test)]
+pub fn set_native_scenes_for_test(native: bool, cx: &mut App) {
+    cx.set_global(NativeScenesForTest(native));
+}
 
 /// The scene's place at the bottom of a task panel
 /// ([`Placement::Panel`]): what the workspace, which owns the scene's page,
@@ -60,9 +256,9 @@ pub struct PanelSlot {
     /// The composer's column as laid out, its menus and prompts included:
     /// the block steps aside where they reach it.
     pub composer: Measured,
-    /// The block's side this frame (at 100 %) and the page it shows; `None`
+    /// The block's side this frame (at 100 %) and what it shows; `None`
     /// while the room is still measured or too small.
-    pub shown: Option<(f32, Entity<WebSurface>)>,
+    pub shown: Option<(f32, ScenePage)>,
     /// The scene's still, drawn in the page's place while it is covered.
     pub still: Option<Arc<RenderImage>>,
     /// Something covers the window this frame (the page steps aside).
@@ -109,13 +305,17 @@ pub fn decode_still(png: &[u8]) -> Option<RenderImage> {
 /// The scene's `still`, filling the block, while `page` is covered (by
 /// what covers the window, `concealed`, or as last painted): drawn in the
 /// GPUI tree, so what covers the block draws over it. Nothing while the
-/// page shows, or with no still of this scene yet.
+/// page shows, with no still of this scene yet, or for the native scene
+/// (GPUI content, which needs none).
 pub fn still_layer(
-    page: &Entity<WebSurface>,
+    page: &ScenePage,
     still: Option<&Arc<RenderImage>>,
     concealed: bool,
     cx: &App,
 ) -> Option<AnyElement> {
+    let ScenePage::Web(page) = page else {
+        return None;
+    };
     let still = still?.clone();
     (concealed || page.read(cx).is_covered()).then(|| {
         div()
@@ -279,6 +479,41 @@ pub fn set_sound_for_test(alert: ciel::Alert, name: Option<&str>, cx: &mut App) 
     let mut sounds = cx.try_global::<CielSounds>().cloned().unwrap_or_default();
     *sounds.of(alert) = name.map(str::to_string);
     cx.set_global(sounds);
+}
+
+/// Play `alert`'s imported sound once (nothing when none is imported),
+/// natively: the native scenes have no page to play it. One sound plays
+/// at a time (one already playing: skipped). A test records the file
+/// asked for instead ([`take_sounds_played_for_test`]).
+pub fn play_sound(alert: ciel::Alert, cx: &mut App) {
+    let Some(name) = sound(alert, cx) else {
+        return;
+    };
+    #[cfg(test)]
+    {
+        cx.default_global::<SoundsPlayedForTest>().0.push(name);
+    }
+    #[cfg(not(test))]
+    {
+        let _ = cx;
+        if let Some(settings) = themes::store_path() {
+            crate::features::alerts::play_file(&sounds_dir(&settings).join(name));
+        }
+    }
+}
+
+/// The sounds a test asked [`play_sound`] for.
+#[cfg(test)]
+#[derive(Default)]
+struct SoundsPlayedForTest(Vec<String>);
+
+#[cfg(test)]
+impl Global for SoundsPlayedForTest {}
+
+/// The sound files [`play_sound`] was asked for since the last call.
+#[cfg(test)]
+pub fn take_sounds_played_for_test(cx: &mut App) -> Vec<String> {
+    std::mem::take(&mut cx.default_global::<SoundsPlayedForTest>().0)
 }
 
 /// Why a sound wasn't imported.

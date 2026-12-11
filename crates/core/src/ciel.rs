@@ -11,29 +11,44 @@
 
 use std::borrow::Cow;
 
-/// A scene the sidebar can show.
+/// A scene the sidebar can show ([`scene_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scene {
-    /// The agent's turn runs.
+    /// The agent's turn runs (the model writes, or runs other tools).
     Processing,
     /// The agent runs read-only tools or explores.
     Explorer,
     /// The agent waits.
     Idle,
+    /// The model reasons: a thinking block streams. Native only: it has no
+    /// page, and the web view shows Processing's for it ([`Scene::page`]).
+    Raphael,
 }
 
 impl Scene {
+    /// The scenes with a page (CielScenes folder).
     pub const ALL: [Scene; 3] = [Scene::Processing, Scene::Explorer, Scene::Idle];
 
-    /// The scene's folder name.
+    /// The scene's name: its page's folder name, `raphael` for Raphael.
     pub fn name(self) -> &'static str {
         match self {
             Scene::Processing => "processing",
             Scene::Explorer => "explorer",
             Scene::Idle => "idle",
+            Scene::Raphael => "raphael",
         }
     }
 
+    /// The scene whose page the web view loads for this one: itself, or
+    /// Processing for Raphael (no page).
+    pub fn page(self) -> Scene {
+        match self {
+            Scene::Raphael => Scene::Processing,
+            scene => scene,
+        }
+    }
+
+    /// A scene with a page, by its folder name.
     pub fn from_name(name: &str) -> Option<Scene> {
         Scene::ALL.into_iter().find(|scene| scene.name() == name)
     }
@@ -88,6 +103,40 @@ impl Placement {
 
     pub fn to_json(self) -> serde_json::Value {
         serde_json::Value::String(self.name().to_string())
+    }
+}
+
+/// The switch that picks what the Companion block paints: `true`, the
+/// native scenes (mini variant, [`crate::scenes`]) painted by the app,
+/// wherever the block is placed, the one [`native_scene`] picks for the
+/// agent's [`Scene`], with no web view, no still and no alert overlay;
+/// `false`, the CielScenes pages ([`Scene`]) in a web view, as before. A
+/// constant while the native scenes are tried out: the web scenes, their
+/// assets and their code stay, unused while it is on.
+pub const NATIVE_SCENES: bool = true;
+
+/// A scene the app paints natively ([`NATIVE_SCENES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeScene {
+    /// [`crate::scenes::raphael`].
+    Raphael,
+    /// [`crate::scenes::idle`].
+    Idle,
+    /// [`crate::scenes::explorer`].
+    Explorer,
+    /// [`crate::scenes::processing`].
+    Processing,
+}
+
+/// The native scene shown for an agent's [`Scene`] ([`scene_for`]): Idle
+/// while it waits, Explorer while it only runs read-only tools, Raphael
+/// while the model reasons, Processing for the rest of its turn.
+pub fn native_scene(scene: Scene) -> NativeScene {
+    match scene {
+        Scene::Idle => NativeScene::Idle,
+        Scene::Explorer => NativeScene::Explorer,
+        Scene::Processing => NativeScene::Processing,
+        Scene::Raphael => NativeScene::Raphael,
     }
 }
 
@@ -159,22 +208,47 @@ pub fn companion_caption<'a>(saved: Option<&'a str>, default: &'a str) -> &'a st
 }
 
 /// What an agent tab is doing, as far as its scene cares: whether its turn
-/// runs, and how many of the tool calls still running only explore
-/// ([`is_exploring_tool`]).
+/// runs, how many of the tool calls still running only explore
+/// ([`is_exploring_tool`]), and whether the model is inside a reasoning
+/// (thinking) block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AgentActivity {
     pub turn_running: bool,
     pub running_tools: usize,
     pub exploring_tools: usize,
+    pub reasoning: bool,
 }
 
 impl AgentActivity {
-    /// The activity a conversation shows: its turn, and the tool items
-    /// still [`ToolStatus::Running`](crate::transcript::ToolStatus).
+    /// The activity a conversation shows: its turn, the tool items still
+    /// [`ToolStatus::Running`](crate::transcript::ToolStatus), and whether
+    /// the message streaming now ends in a thinking block.
+    ///
+    /// Reasoning is known only from the provider's thinking events (Pi's
+    /// `message_update` `thinking_start` / `thinking_delta`): a thinking
+    /// block is the latest block of the message being streamed from its
+    /// first event until the next block starts (text or a tool call) or the
+    /// message ends. A provider or model that sends no thinking events never
+    /// reasons here; one that streams reasoning back into an earlier block
+    /// after text began (`openai-completions` may) reads as writing.
     pub fn of(transcript: &crate::transcript::Transcript) -> Self {
-        use crate::transcript::{Item, ToolStatus};
+        use crate::transcript::{Block, Item, ToolStatus};
+        let reasoning = transcript
+            .streaming_item()
+            .and_then(|at| transcript.items.get(at))
+            .is_some_and(|item| {
+                matches!(
+                    item,
+                    Item::Assistant {
+                        blocks,
+                        streaming: true,
+                        ..
+                    } if matches!(blocks.last(), Some(Block::Thinking(_)))
+                )
+            });
         let mut activity = AgentActivity {
             turn_running: transcript.running,
+            reasoning,
             ..AgentActivity::default()
         };
         // Running calls are the latest ones: stop once all were seen.
@@ -204,13 +278,21 @@ impl AgentActivity {
 /// The scene an agent shows: [`Scene::Idle`] while it waits (no turn runs,
 /// which includes a backend that is not running or exited);
 /// [`Scene::Explorer`] while its turn runs only exploring tools (at least
-/// one, every one [`is_exploring_tool`]); [`Scene::Processing`] while its
-/// turn runs anything else, or no tool (the model thinks or writes).
+/// one, every one [`is_exploring_tool`]); [`Scene::Processing`] while it
+/// runs any other tool; with no tool running, [`Scene::Raphael`] while the
+/// model reasons and [`Scene::Processing`] otherwise (it writes its reply
+/// or a tool call). A running tool wins over a reasoning block.
 pub fn scene_for(activity: &AgentActivity) -> Scene {
     if !activity.turn_running {
         Scene::Idle
-    } else if activity.running_tools > 0 && activity.exploring_tools == activity.running_tools {
-        Scene::Explorer
+    } else if activity.running_tools > 0 {
+        if activity.exploring_tools == activity.running_tools {
+            Scene::Explorer
+        } else {
+            Scene::Processing
+        }
+    } else if activity.reasoning {
+        Scene::Raphael
     } else {
         Scene::Processing
     }
@@ -257,10 +339,10 @@ pub const HOST_SCRIPT: &str = "(function(){window.cielSound=function(k){try{var 
 /// `<scene>/index.html`), after [`HOST_STYLE_LINK`].
 pub const HOST_SCRIPT_TAG: &str = r#"<script src="../shared/host.js"></script>"#;
 
-/// The path (relative to the scene origin) a scene loads at: its mini
-/// variant at 30 frames per second.
+/// The path (relative to the scene origin) a scene loads at: its page's
+/// ([`Scene::page`]) mini variant at 30 frames per second.
 pub fn scene_path(scene: Scene) -> String {
-    format!("{}/index.html?variant=mini&fps=30", scene.name())
+    format!("{}/index.html?variant=mini&fps=30", scene.page().name())
 }
 
 /// An alert the scene draws over itself (CielScenes `alert-overlay.js`).
@@ -289,6 +371,14 @@ impl Alert {
         match self {
             Alert::Failed => "failed",
             Alert::Warning => "warning",
+        }
+    }
+
+    /// The native overlay that shows it.
+    pub fn overlay_kind(self) -> crate::scenes::alert::AlertKind {
+        match self {
+            Alert::Failed => crate::scenes::alert::AlertKind::Failed,
+            Alert::Warning => crate::scenes::alert::AlertKind::Warning,
         }
     }
 }
@@ -478,6 +568,278 @@ pub fn still_due(clock: StillClock) -> bool {
         None => true,
         Some(ms) => clock.window_active && ms >= STILL_EVERY_MS,
     }
+}
+
+/// Frames per second the native Raphael scene paints at most.
+pub const RAPHAEL_FPS: f64 = 60.;
+
+/// Paces the native Raphael scene on the display's refresh: every refresh
+/// asks [`RaphaelPacer::paint_at`] whether it paints a new frame, so the
+/// scene keeps to [`RAPHAEL_FPS`] on a faster display and to the display's
+/// own rate on a slower one. The scene's clock is not the pacer's: frames
+/// show the scene at the time they paint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RaphaelPacer {
+    /// When the next frame is due, in milliseconds on the caller's clock.
+    due_ms: Option<f64>,
+}
+
+impl RaphaelPacer {
+    /// Whether the refresh at `now_ms` paints a new frame. Frames fall
+    /// due every 1/[`RAPHAEL_FPS`] of a second; a refresh up to a quarter of
+    /// that early paints the frame due (so a 60 Hz display's jitter skips
+    /// none), and one later than a quarter starts the cadence over from
+    /// itself instead of painting the missed frames.
+    pub fn paint_at(&mut self, now_ms: f64) -> bool {
+        let interval = 1000. / RAPHAEL_FPS;
+        let slack = interval / 4.;
+        self.due_ms = match self.due_ms {
+            Some(due) if now_ms + slack < due => return false,
+            Some(due) if now_ms - due <= slack => Some(due + interval),
+            _ => Some(now_ms + interval),
+        };
+        true
+    }
+}
+
+/// A run of a native frame's ops painted as one piece, in order: shapes
+/// (circles, polygons and lines) painted together, or one image stamp,
+/// painted on its own so its alpha can apply to the whole image (GPUI
+/// draws images at an element's opacity only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaintRun {
+    Shapes(std::ops::Range<usize>),
+    Stamp(usize),
+}
+
+/// `ops` (of any native scene) split into [`PaintRun`]s, in paint order.
+pub fn paint_runs<I>(ops: &[crate::scenes::kit::frame::Op<I>]) -> Vec<PaintRun> {
+    let mut runs = Vec::new();
+    let mut shapes: Option<usize> = None;
+    for (at, op) in ops.iter().enumerate() {
+        if matches!(op, crate::scenes::kit::frame::Op::Stamp { .. }) {
+            if let Some(start) = shapes.take() {
+                runs.push(PaintRun::Shapes(start..at));
+            }
+            runs.push(PaintRun::Stamp(at));
+        } else {
+            shapes.get_or_insert(at);
+        }
+    }
+    if let Some(start) = shapes {
+        runs.push(PaintRun::Shapes(start..ops.len()));
+    }
+    runs
+}
+
+/// The turn about `centre` that carries `reference` onto `now`, vertex for
+/// vertex within `tolerance` pixels, as `(sin, cos)`; `None` when `now` is
+/// anything else (another shape, size or centre). The glyph rings only
+/// turn from frame to frame, so their fill is tessellated once and turned.
+pub fn rigid_turn(
+    reference: &[Vec<crate::scenes::raphael::frame::Point>],
+    now: &[Vec<crate::scenes::raphael::frame::Point>],
+    centre: crate::scenes::raphael::frame::Point,
+    tolerance: f32,
+) -> Option<(f32, f32)> {
+    if reference.len() != now.len() || reference.iter().zip(now).any(|(a, b)| a.len() != b.len()) {
+        return None;
+    }
+    let (cx, cy) = (f64::from(centre.x), f64::from(centre.y));
+    let offset =
+        |q: &crate::scenes::raphael::frame::Point| (f64::from(q.x) - cx, f64::from(q.y) - cy);
+    // The turn is read off the first vertex away from the centre, then
+    // every vertex must agree with it.
+    let anchor = reference
+        .iter()
+        .flatten()
+        .zip(now.iter().flatten())
+        .find(|(a, _)| {
+            let (x, y) = offset(a);
+            x.hypot(y) > 1.
+        });
+    let (sin, cos) = match anchor {
+        Some((a, b)) => {
+            let ((ax, ay), (bx, by)) = (offset(a), offset(b));
+            (by.atan2(bx) - ay.atan2(ax)).sin_cos()
+        }
+        None => (0., 1.),
+    };
+    let tolerance = f64::from(tolerance);
+    let fits = reference
+        .iter()
+        .flatten()
+        .zip(now.iter().flatten())
+        .all(|(a, b)| {
+            let ((ax, ay), (bx, by)) = (offset(a), offset(b));
+            (ax * cos - ay * sin - bx).abs() <= tolerance
+                && (ax * sin + ay * cos - by).abs() <= tolerance
+        });
+    fits.then_some((sin as f32, cos as f32))
+}
+
+/// A frame origin at `scale`, in device pixels, split for a
+/// [`TurningMask`]: the whole device pixel at or before it, and the rest,
+/// rounded to a quarter of a device pixel. A mask baked for one rest draws
+/// wherever the frame moves by whole device pixels.
+pub fn device_snap(origin: f32, scale: f32) -> (f32, f32) {
+    let at = (origin * scale * 4.).round() / 4.;
+    (at.floor(), at - at.floor())
+}
+
+/// A shape that only turns about a centre, baked once as an alpha mask
+/// (GPUI rasterizes the SVG once into its atlas) and drawn turned, instead
+/// of filling its triangles every frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurningMask {
+    /// The square the mask covers, from the frame origin's whole device
+    /// pixel ([`device_snap`]): its left and top edges and its side, in
+    /// whole device pixels.
+    pub left: f32,
+    pub top: f32,
+    pub side: f32,
+    /// The shape, filled nonzero, `side / scale` logical pixels across.
+    pub svg: String,
+}
+
+/// How a [`TurningMask`] inks its shape, as the painter would draw it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MaskInk {
+    /// Polygons filled with the nonzero rule as one path.
+    Fill,
+    /// One polyline stroked `width` wide with mitered joins (miter limit
+    /// 4, as GPUI's stroker), closed or with round caps.
+    Stroke { width: f32, closed: bool },
+}
+
+/// `shapes` (frame pixels) inked by `ink` as a [`TurningMask`], for a
+/// frame whose origin lies `rest` device pixels past a whole one at
+/// `scale`: a square on whole device pixels round `centre` that holds the
+/// shape at any turn. `None` when there is nothing to ink (no polygon of
+/// three points, no line of two).
+pub fn turning_mask(
+    shapes: &[Vec<crate::scenes::raphael::frame::Point>],
+    ink: MaskInk,
+    centre: crate::scenes::raphael::frame::Point,
+    rest: (f32, f32),
+    scale: f32,
+) -> Option<TurningMask> {
+    use std::fmt::Write as _;
+    let (least, margin, style) = match ink {
+        MaskInk::Fill => (3, 0., r#"fill-rule="nonzero""#.to_string()),
+        MaskInk::Stroke { width, closed } => (
+            2,
+            // A miter reaches at most its limit (4) times half the width.
+            2. * width,
+            format!(
+                r##"fill="none" stroke="#000" stroke-width="{width}" stroke-linejoin="miter" stroke-miterlimit="4" stroke-linecap="{}""##,
+                if closed { "butt" } else { "round" }
+            ),
+        ),
+    };
+    let close = !matches!(ink, MaskInk::Stroke { closed: false, .. });
+    let inked = || shapes.iter().filter(move |shape| shape.len() >= least);
+    let reach = inked()
+        .flatten()
+        .map(|q| (q.x - centre.x).hypot(q.y - centre.y))
+        .reduce(f32::max)?;
+    let (cx, cy) = (rest.0 + centre.x * scale, rest.1 + centre.y * scale);
+    // One device pixel of room for the edges' anti-aliasing.
+    let reach = (reach + margin) * scale + 1.;
+    let (left, top) = ((cx - reach).floor(), (cy - reach).floor());
+    let side = ((cx + reach).ceil() - left).max((cy + reach).ceil() - top);
+    let mut path = String::new();
+    for shape in inked() {
+        for (i, q) in shape.iter().enumerate() {
+            let x = (rest.0 + q.x * scale - left) / scale;
+            let y = (rest.1 + q.y * scale - top) / scale;
+            let _ = write!(path, "{}{x:.3} {y:.3}", if i == 0 { 'M' } else { 'L' });
+        }
+        if close {
+            path.push('Z');
+        }
+    }
+    let across = side / scale;
+    Some(TurningMask {
+        left,
+        top,
+        side,
+        svg: format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{across}" height="{across}" viewBox="0 0 {across} {across}"><path {style} d="{path}"/></svg>"#
+        ),
+    })
+}
+
+/// The triangles of a round cap of `radius` at a line's `end`, bulging
+/// along `outward` (away from the line, any length): a half disc fanned
+/// from `end`, wholly beyond the line's butt end, so the two never
+/// overlap. GPUI's stroker draws butt caps only.
+pub fn round_cap(
+    end: crate::scenes::raphael::frame::Point,
+    outward: crate::scenes::raphael::frame::Point,
+    radius: f32,
+) -> Vec<[crate::scenes::raphael::frame::Point; 3]> {
+    use crate::scenes::raphael::frame::Point;
+    let length = outward.x.hypot(outward.y);
+    if !(length > 0. && radius > 0.) {
+        return Vec::new();
+    }
+    let (dx, dy) = (outward.x / length, outward.y / length);
+    // Across the line: one side of the half disc to the other.
+    let (nx, ny) = (-dy, dx);
+    let slices = ((radius * 3.).ceil() as usize).clamp(4, 16);
+    let at = |i: usize| {
+        let angle = std::f32::consts::PI * i as f32 / slices as f32;
+        let (s, c) = angle.sin_cos();
+        Point {
+            x: end.x + radius * (nx * c + dx * s),
+            y: end.y + radius * (ny * c + dy * s),
+        }
+    };
+    (0..slices).map(|i| [end, at(i), at(i + 1)]).collect()
+}
+
+/// The two triangles of a line from `from` to `to`, `width` wide with butt
+/// ends: what GPUI's stroker makes of it, without building a path. `None`
+/// for a line of no length or width.
+pub fn segment_quad(
+    from: crate::scenes::raphael::frame::Point,
+    to: crate::scenes::raphael::frame::Point,
+    width: f32,
+) -> Option<[[crate::scenes::raphael::frame::Point; 3]; 2]> {
+    use crate::scenes::raphael::frame::Point;
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let length = dx.hypot(dy);
+    if !(length > 0. && width > 0.) {
+        return None;
+    }
+    // Half the width across the line.
+    let (nx, ny) = (-dy / length * width / 2., dx / length * width / 2.);
+    let side = |q: Point, sign: f32| Point {
+        x: q.x + sign * nx,
+        y: q.y + sign * ny,
+    };
+    let (a, b) = (side(from, 1.), side(to, 1.));
+    let (c, d) = (side(to, -1.), side(from, -1.));
+    Some([[a, b, c], [a, c, d]])
+}
+
+/// A line's alpha as one of 256 steps (what an 8-bit target shows): lines
+/// of a batch with the same step are stroked as one path.
+pub fn alpha_step(alpha: f32) -> u8 {
+    (alpha.clamp(0., 1.) * 255.).round() as u8
+}
+
+/// The streamed image (one that changes as the scene runs, as Raphael's
+/// nebula) to bake now, off the UI thread: the one the frame wants, unless
+/// it is the one `ready` (drawn meanwhile, however old) or another bake of
+/// that stream is on its way (one at a time; the next frame asks again).
+pub fn stream_to_bake<I: Copy + PartialEq>(
+    wanted: I,
+    ready: Option<I>,
+    baking: Option<I>,
+) -> Option<I> {
+    (ready != Some(wanted) && baking.is_none()).then_some(wanted)
 }
 
 /// The Content-Type of a servable file, by extension.
@@ -799,6 +1161,9 @@ mod tests {
         );
         assert_eq!(alert_ms(Alert::Failed), 5000);
         assert_eq!(alert_ms(Alert::Warning), 3_600_000);
+        use crate::scenes::alert::AlertKind;
+        assert_eq!(Alert::Failed.overlay_kind(), AlertKind::Failed);
+        assert_eq!(Alert::Warning.overlay_kind(), AlertKind::Warning);
     }
 
     #[test]
@@ -1025,15 +1390,16 @@ mod tests {
     fn scene_follows_the_turn_and_its_running_tools() {
         let idle = AgentActivity::default();
         assert_eq!(scene_for(&idle), Scene::Idle);
-        let thinking = AgentActivity {
+        let writing = AgentActivity {
             turn_running: true,
             ..idle
         };
-        assert_eq!(scene_for(&thinking), Scene::Processing);
+        assert_eq!(scene_for(&writing), Scene::Processing);
         let exploring = AgentActivity {
             turn_running: true,
             running_tools: 2,
             exploring_tools: 2,
+            reasoning: false,
         };
         assert_eq!(scene_for(&exploring), Scene::Explorer);
         let mixed = AgentActivity {
@@ -1047,6 +1413,141 @@ mod tests {
             ..exploring
         };
         assert_eq!(scene_for(&stale), Scene::Idle);
+    }
+
+    #[test]
+    fn reasoning_shows_raphael_until_a_tool_runs() {
+        let reasoning = AgentActivity {
+            turn_running: true,
+            reasoning: true,
+            ..AgentActivity::default()
+        };
+        assert_eq!(scene_for(&reasoning), Scene::Raphael);
+        // A tool that runs while a block is open wins.
+        let reading = AgentActivity {
+            running_tools: 1,
+            exploring_tools: 1,
+            ..reasoning
+        };
+        assert_eq!(scene_for(&reading), Scene::Explorer);
+        let running = AgentActivity {
+            running_tools: 1,
+            ..reasoning
+        };
+        assert_eq!(scene_for(&running), Scene::Processing);
+        // No turn, no scene but Idle.
+        let stale = AgentActivity {
+            turn_running: false,
+            ..reasoning
+        };
+        assert_eq!(scene_for(&stale), Scene::Idle);
+    }
+
+    fn update(event: serde_json::Value) -> serde_json::Value {
+        json!({"type": "message_update", "assistantMessageEvent": event})
+    }
+
+    fn assistant_start() -> serde_json::Value {
+        json!({"type": "message_start", "message": {"role": "assistant", "content": []}})
+    }
+
+    #[test]
+    fn reasoning_then_a_tool_then_reasoning_then_the_reply() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&assistant_start());
+        assert_eq!(scene_of(&t), Scene::Processing, "nothing streamed yet");
+
+        // Reasoning, then a tool call: Raphael until the call starts.
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&update(
+            json!({"type": "thinking_delta", "contentIndex": 0, "delta": "Let me look."}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&update(
+            json!({"type": "thinking_end", "contentIndex": 0, "content": "Let me look."}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael, "until the next block");
+        t.apply(&update(
+            json!({"type": "toolcall_start", "contentIndex": 1}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Processing, "it writes the call");
+        t.apply(&json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse", "content": [{"type": "thinking", "thinking": "Let me look."}, {"type": "toolCall"}]}}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&start("r1", "read", json!({"path": "a.rs"})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&end("r1"));
+        assert_eq!(scene_of(&t), Scene::Processing);
+
+        // Reasoning again, then the reply.
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&update(json!({"type": "text_start", "contentIndex": 1})));
+        assert_eq!(scene_of(&t), Scene::Processing, "it writes the reply");
+        t.apply(&update(
+            json!({"type": "text_delta", "contentIndex": 1, "delta": "Done."}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "thinking", "thinking": "ok"}, {"type": "text", "text": "Done."}]}}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&json!({"type": "agent_end"}));
+        t.apply(&json!({"type": "agent_settled", "aborted": false}));
+        assert_eq!(scene_of(&t), Scene::Idle);
+    }
+
+    #[test]
+    fn a_tool_that_runs_while_the_model_reasons_wins() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&start("r1", "grep", json!({})));
+        assert_eq!(scene_of(&t), Scene::Explorer);
+        t.apply(&start("b1", "bash", json!({"command": "cargo test"})));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        t.apply(&end("b1"));
+        t.apply(&end("r1"));
+        assert_eq!(scene_of(&t), Scene::Raphael, "the block is still open");
+    }
+
+    #[test]
+    fn without_thinking_events_the_model_never_reasons() {
+        // A provider that sends only text: Processing all along.
+        let mut t = Transcript::default();
+        t.apply(&json!({"type": "agent_start"}));
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "text_delta", "contentIndex": 0, "delta": "Hi"}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Processing);
+        // A message that only thought, once it ended, no longer reasons.
+        t.apply(&assistant_start());
+        t.apply(&update(
+            json!({"type": "thinking_start", "contentIndex": 0}),
+        ));
+        assert_eq!(scene_of(&t), Scene::Raphael);
+        t.apply(&json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "thinking", "thinking": "x"}]}}));
+        assert_eq!(scene_of(&t), Scene::Processing);
+    }
+
+    #[test]
+    fn raphael_has_no_page_and_loads_processings() {
+        assert_eq!(Scene::Raphael.page(), Scene::Processing);
+        for scene in Scene::ALL {
+            assert_eq!(scene.page(), scene);
+        }
+        assert!(!Scene::ALL.contains(&Scene::Raphael));
+        assert_eq!(Scene::from_name("raphael"), None);
+        assert_eq!(scene_path(Scene::Raphael), scene_path(Scene::Processing));
     }
 
     #[test]
@@ -1066,7 +1567,7 @@ mod tests {
         assert_eq!(scene_of(&t), Scene::Explorer);
         t.apply(&end("r1"));
         t.apply(&end("g1"));
-        // Back to the model thinking.
+        // Back to the model, no thinking block streaming.
         assert_eq!(scene_of(&t), Scene::Processing);
         t.apply(&start("s1", "subagent_run", json!({"agent": "explore"})));
         assert_eq!(scene_of(&t), Scene::Explorer);
@@ -1406,5 +1907,347 @@ mod tests {
         assert_eq!(companion_caption(Some("Aria"), "Companion"), "Aria");
         assert_eq!(companion_caption(None, "Companion"), "Companion");
         assert_eq!(companion_caption(None, "Compañero"), "Compañero");
+    }
+
+    #[test]
+    fn the_companion_ships_with_the_native_scenes() {
+        const { assert!(NATIVE_SCENES) };
+    }
+
+    #[test]
+    fn the_native_scene_follows_what_the_agent_does() {
+        assert_eq!(native_scene(Scene::Idle), NativeScene::Idle);
+        assert_eq!(native_scene(Scene::Processing), NativeScene::Processing);
+        assert_eq!(native_scene(Scene::Explorer), NativeScene::Explorer);
+        assert_eq!(native_scene(Scene::Raphael), NativeScene::Raphael);
+        let waiting = AgentActivity::default();
+        assert_eq!(native_scene(scene_for(&waiting)), NativeScene::Idle);
+        let working = AgentActivity {
+            turn_running: true,
+            running_tools: 1,
+            exploring_tools: 0,
+            reasoning: false,
+        };
+        assert_eq!(native_scene(scene_for(&working)), NativeScene::Processing);
+        let reasoning = AgentActivity {
+            turn_running: true,
+            reasoning: true,
+            ..AgentActivity::default()
+        };
+        assert_eq!(native_scene(scene_for(&reasoning)), NativeScene::Raphael);
+        let exploring = AgentActivity {
+            turn_running: true,
+            running_tools: 1,
+            exploring_tools: 1,
+            reasoning: true,
+        };
+        assert_eq!(native_scene(scene_for(&exploring)), NativeScene::Explorer);
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    /// Frames `pacer` paints over `seconds` of a display refreshing at
+    /// `hz`, each refresh `jitter(i)` milliseconds off its slot.
+    fn paints(hz: f64, seconds: f64, jitter: impl Fn(usize) -> f64) -> Vec<f64> {
+        let mut pacer = RaphaelPacer::default();
+        let refreshes = (hz * seconds) as usize;
+        (0..refreshes)
+            .map(|i| i as f64 * 1000. / hz + jitter(i))
+            .filter(|&now| pacer.paint_at(now))
+            .collect()
+    }
+
+    #[test]
+    fn a_fast_display_paints_about_sixty_frames_a_second() {
+        for hz in [120., 144., 165., 240., 360.] {
+            let painted = paints(hz, 10., |_| 0.).len();
+            assert!((590..=601).contains(&painted), "{hz} Hz: {painted} frames");
+        }
+    }
+
+    #[test]
+    fn frames_on_a_fast_display_are_never_closer_than_three_quarters_of_a_tick() {
+        let painted = paints(144., 10., |_| 0.);
+        let shortest = painted
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(f64::INFINITY, f64::min);
+        assert!(shortest >= 0.75 * 1000. / RAPHAEL_FPS, "{shortest} ms");
+    }
+
+    #[test]
+    fn a_sixty_hz_display_paints_every_refresh_despite_jitter() {
+        // Up to 3 ms early or late, in a fixed pattern.
+        let jitter = |i: usize| [0., 3., -3., 1.5, -2., 2.5][i % 6];
+        assert_eq!(paints(60., 10., jitter).len(), 600);
+        assert_eq!(paints(59.94, 10., |_| 0.).len(), 599);
+    }
+
+    #[test]
+    fn a_slow_display_paints_every_refresh() {
+        assert_eq!(paints(50., 10., |_| 0.).len(), 500);
+        assert_eq!(paints(30., 10., |_| 0.).len(), 300);
+        // 75 Hz: some refreshes are skipped, never more than 60 a second.
+        let painted = paints(75., 10., |_| 0.).len();
+        assert!((450..=600).contains(&painted), "{painted}");
+    }
+
+    #[test]
+    fn a_late_refresh_restarts_the_cadence_without_catching_up() {
+        let mut pacer = RaphaelPacer::default();
+        assert!(pacer.paint_at(0.));
+        // The UI thread stalls for 200 ms: one frame, then the cadence
+        // starts over from it instead of painting the missed ones.
+        assert!(pacer.paint_at(200.));
+        assert!(!pacer.paint_at(205.));
+        assert!(!pacer.paint_at(210.));
+        assert!(pacer.paint_at(200. + 1000. / RAPHAEL_FPS));
+    }
+
+    #[test]
+    fn a_frame_origin_snaps_to_whole_device_pixels_and_quarters() {
+        assert_eq!(device_snap(10.3, 1.), (10., 0.25));
+        assert_eq!(device_snap(10.9, 1.), (11., 0.));
+        assert_eq!(device_snap(7., 1.5), (10., 0.5));
+        assert_eq!(device_snap(4., 1.25), (5., 0.));
+    }
+
+    #[test]
+    fn a_turning_mask_covers_the_shape_at_any_turn_on_whole_device_pixels() {
+        let centre = p(50., 50.);
+        let triangle = vec![p(60., 50.), p(50., 70.), p(40., 50.)];
+        let mask =
+            turning_mask(&[triangle], MaskInk::Fill, centre, (0.25, 0.5), 1.5).expect("a mask");
+        // The centre lies at (75.25, 75.5) device pixels and the shape
+        // reaches 20 px (30 device pixels) from it, plus one for the edges.
+        assert_eq!((mask.left, mask.top, mask.side), (44., 44., 63.));
+        assert!(
+            mask.svg.starts_with(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="42" height="42" viewBox="0 0 42 42">"#
+            ),
+            "{}",
+            mask.svg
+        );
+        // Each vertex in the square's logical pixels: (0.25 + 60 * 1.5 -
+        // 44) / 1.5 across, (0.5 + 50 * 1.5 - 44) / 1.5 down.
+        assert!(
+            mask.svg.contains(
+                r#"<path fill-rule="nonzero" d="M30.833 21.000L20.833 41.000L10.833 21.000Z"/>"#
+            ),
+            "{}",
+            mask.svg
+        );
+    }
+
+    #[test]
+    fn no_polygon_makes_no_turning_mask() {
+        let centre = p(50., 50.);
+        assert_eq!(turning_mask(&[], MaskInk::Fill, centre, (0., 0.), 1.), None);
+        let line = vec![p(60., 50.), p(70., 50.)];
+        assert_eq!(
+            turning_mask(&[line], MaskInk::Fill, centre, (0., 0.), 1.),
+            None
+        );
+        let dot = vec![p(60., 50.)];
+        let open = MaskInk::Stroke {
+            width: 2.,
+            closed: false,
+        };
+        assert_eq!(turning_mask(&[dot], open, centre, (0., 0.), 1.), None);
+    }
+
+    #[test]
+    fn a_stroked_turning_mask_holds_the_line_and_its_miters() {
+        let centre = p(50., 50.);
+        let diamond = vec![p(60., 50.), p(50., 60.), p(40., 50.), p(50., 40.)];
+        let closed = MaskInk::Stroke {
+            width: 2.,
+            closed: true,
+        };
+        let mask = turning_mask(std::slice::from_ref(&diamond), closed, centre, (0., 0.), 1.)
+            .expect("a mask");
+        // 10 px out, plus a miter's reach (twice the width), plus one.
+        assert_eq!((mask.left, mask.top, mask.side), (35., 35., 30.));
+        assert!(
+            mask.svg.contains(
+                r##"<path fill="none" stroke="#000" stroke-width="2" stroke-linejoin="miter" stroke-miterlimit="4" stroke-linecap="butt" d="M25.000 15.000L15.000 25.000L5.000 15.000L15.000 5.000Z"/>"##
+            ),
+            "{}",
+            mask.svg
+        );
+        let open = MaskInk::Stroke {
+            width: 2.,
+            closed: false,
+        };
+        let mask = turning_mask(&[diamond], open, centre, (0., 0.), 1.).expect("a mask");
+        assert!(
+            mask.svg.contains(
+                r#"stroke-linecap="round" d="M25.000 15.000L15.000 25.000L5.000 15.000L15.000 5.000"/>"#
+            ),
+            "{}",
+            mask.svg
+        );
+    }
+
+    #[test]
+    fn a_segment_is_the_two_triangles_of_its_band() {
+        let [first, second] = segment_quad(p(0., 0.), p(10., 0.), 2.).expect("a band");
+        assert_eq!(first, [p(0., 1.), p(10., 1.), p(10., -1.)]);
+        assert_eq!(second, [p(0., 1.), p(10., -1.), p(0., -1.)]);
+        assert_eq!(segment_quad(p(3., 4.), p(3., 4.), 2.), None, "no length");
+        assert_eq!(segment_quad(p(0., 0.), p(10., 0.), 0.), None, "no width");
+    }
+
+    use crate::scenes::raphael::frame::{Circle, ImageId, Op, Point, Rgb};
+
+    fn p(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+
+    #[test]
+    fn stamps_paint_on_their_own_between_runs_of_shapes() {
+        let shapes = |n| Op::Circles {
+            color: Rgb::new(n, n, n),
+            circles: vec![Circle {
+                centre: p(1., 1.),
+                radius: 1.,
+                alpha: 1.,
+            }],
+        };
+        let stamp = Op::Stamp {
+            image: ImageId::MiniSceneBase,
+            centre: p(0., 0.),
+            half_size: 1.,
+            alpha: 0.5,
+        };
+        let ops = [
+            stamp.clone(),
+            stamp.clone(),
+            shapes(1),
+            shapes(2),
+            stamp.clone(),
+            shapes(3),
+        ];
+        assert_eq!(
+            paint_runs(&ops),
+            [
+                PaintRun::Stamp(0),
+                PaintRun::Stamp(1),
+                PaintRun::Shapes(2..4),
+                PaintRun::Stamp(4),
+                PaintRun::Shapes(5..6),
+            ]
+        );
+        assert!(paint_runs::<ImageId>(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_turned_ring_is_recognised_and_anything_else_is_not() {
+        let centre = p(100., 100.);
+        let reference = vec![
+            vec![p(100., 100.), p(150., 100.), p(150., 120.)],
+            vec![p(60., 100.), p(70., 90.), p(80., 100.)],
+        ];
+        let turn = |points: &[Vec<Point>], angle: f32| -> Vec<Vec<Point>> {
+            let (s, c) = angle.sin_cos();
+            points
+                .iter()
+                .map(|polygon| {
+                    polygon
+                        .iter()
+                        .map(|q| {
+                            let (dx, dy) = (q.x - centre.x, q.y - centre.y);
+                            p(centre.x + dx * c - dy * s, centre.y + dx * s + dy * c)
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let (s, c) = rigid_turn(&reference, &turn(&reference, 0.3), centre, 0.01).unwrap();
+        assert!((s - 0.3f32.sin()).abs() < 1e-5 && (c - 0.3f32.cos()).abs() < 1e-5);
+        assert_eq!(
+            rigid_turn(&reference, &reference, centre, 0.01),
+            Some((0., 1.))
+        );
+        // Moved, reshaped, or other polygons: no turn.
+        let mut nudged = turn(&reference, 0.3);
+        nudged[1][2].x += 0.5;
+        assert_eq!(rigid_turn(&reference, &nudged, centre, 0.01), None);
+        assert_eq!(rigid_turn(&reference, &reference[..1], centre, 0.01), None);
+        let mut fewer = reference.clone();
+        fewer[1].pop();
+        assert_eq!(rigid_turn(&reference, &fewer, centre, 0.01), None);
+        // Turned about another centre.
+        let turned = turn(&reference, 0.3);
+        assert_eq!(rigid_turn(&reference, &turned, p(90., 100.), 0.01), None);
+        let scaled: Vec<Vec<Point>> = reference
+            .iter()
+            .map(|polygon| {
+                polygon
+                    .iter()
+                    .map(|q| p(100. + (q.x - 100.) * 1.1, 100. + (q.y - 100.) * 1.1))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(rigid_turn(&reference, &scaled, centre, 0.01), None);
+        assert_eq!(rigid_turn(&[], &[], centre, 0.01), Some((0., 1.)));
+    }
+
+    #[test]
+    fn a_round_cap_is_a_half_disc_beyond_the_end() {
+        let end = p(10., 10.);
+        let cap = round_cap(end, p(3., 0.), 2.);
+        assert!(cap.len() >= 4, "{}", cap.len());
+        let mut area = 0.;
+        for [a, b, c] in &cap {
+            assert_eq!(*a, end, "fanned from the end");
+            for q in [b, c] {
+                let r = f64::from(q.x - end.x).hypot(f64::from(q.y - end.y));
+                close(r.round(), 2.);
+                assert!(q.x >= end.x - 1e-5, "beyond the butt end: {q:?}");
+            }
+            area += 0.5 * f64::from((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs();
+        }
+        let half_disc = std::f64::consts::PI * 2.;
+        assert!(
+            area > 0.9 * half_disc && area <= half_disc,
+            "{area} of {half_disc}"
+        );
+        // Both sides of the end are reached.
+        let ys: Vec<f32> = cap.iter().flat_map(|t| [t[1].y, t[2].y]).collect();
+        assert!(ys.iter().any(|y| (y - 12.).abs() < 1e-4));
+        assert!(ys.iter().any(|y| (y - 8.).abs() < 1e-4));
+        assert!(round_cap(end, p(0., 0.), 2.).is_empty(), "no direction");
+        assert!(round_cap(end, p(1., 0.), 0.).is_empty(), "no width");
+    }
+
+    #[test]
+    fn line_alphas_group_by_eight_bit_step() {
+        assert_eq!(alpha_step(0.), 0);
+        assert_eq!(alpha_step(1.), 255);
+        assert_eq!(alpha_step(0.5), 128);
+        assert_eq!(alpha_step(0.501), alpha_step(0.5));
+        assert_eq!(alpha_step(-1.), 0);
+        assert_eq!(alpha_step(2.), 255);
+    }
+
+    #[test]
+    fn the_nebula_bakes_one_at_a_time_and_never_again_once_ready() {
+        let step = |step| ImageId::MiniNebula { step, side_px: 108 };
+        assert_eq!(stream_to_bake(step(1), None, None), Some(step(1)));
+        assert_eq!(stream_to_bake(step(1), Some(step(1)), None), None);
+        assert_eq!(stream_to_bake(step(2), Some(step(1)), None), Some(step(2)));
+        assert_eq!(
+            stream_to_bake(step(3), Some(step(1)), Some(step(2))),
+            None,
+            "one on its way"
+        );
+        let wider = ImageId::MiniNebula {
+            step: 2,
+            side_px: 140,
+        };
+        assert_eq!(stream_to_bake(wider, Some(step(2)), None), Some(wider));
     }
 }
