@@ -23,6 +23,9 @@ impl SceneModel for Explorer {
 
     const SELECTOR: &'static str = SELECTOR;
 
+    const ALERT_SCENE: gentle_core::scenes::alert::overlay::AlertScene =
+        gentle_core::scenes::alert::overlay::AlertScene::Explorer;
+
     fn frame(&self, ms: f64, width: f32, height: f32, scale_factor: f32) -> Frame {
         self.0.frame(ms, width, height, scale_factor)
     }

@@ -23,7 +23,8 @@
 //! only to look at: a click on it never takes the keyboard from the app.
 //!
 //! An alert that shows plays its imported sound once, in the page (see
-//! `features::ciel`); a kind with no sound, or no block drawn, is silent.
+//! `features::ciel`), or natively with the native scenes; a kind with no
+//! sound, or no block drawn, is silent.
 //!
 //! Under the scene, outside the page's bounds, a one-line caption names
 //! the companion (`features::ciel::name_caption`); the block's room counts
@@ -35,8 +36,10 @@
 //! while the agent waits, Explorer while it only runs read-only tools,
 //! Raphael while the model reasons, Processing for the rest of its turn),
 //! a new view when it changes, the last one's images dropped. The web view
-//! has no Raphael page and shows Processing's for it (`Scene::page`). No web view, no still, and the
-//! alert is still followed but nothing shows or plays it.
+//! has no Raphael page and shows Processing's for it (`Scene::page`). No web view and no still;
+//! the followed alert draws natively over the scene (`NativeView::set_alert`; a scene change
+//! keeps it, a new alert replaces it) and its sound plays natively
+//! (`features::ciel::play_sound`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -233,15 +236,21 @@ impl Workspace {
             return;
         }
         if native {
-            // GPUI content: nothing to step aside from, no still, and no
-            // alert overlay or sound (the page played them).
+            // GPUI content: nothing to step aside from and no still. The
+            // alert draws over the scene, and its sound plays here.
             let wanted = gentle_core::ciel::native_scene(self.active_ciel_scene());
             if let Some(shown) = self.ciel.native.take_if(|shown| shown.scene() != wanted) {
                 // Another scene: the last one's images leave the atlas.
                 shown.release(window, cx);
             }
-            if self.ciel.native.is_none() {
-                self.ciel.native = Some(NativeView::new(wanted, cx));
+            let scene = self
+                .ciel
+                .native
+                .get_or_insert_with(|| NativeView::new(wanted, cx))
+                .clone();
+            scene.set_alert(self.ciel.alert, Instant::now(), cx);
+            if let Some(sound) = ciel_sound(alert, cx) {
+                crate::features::ciel::play_sound(sound, cx);
             }
             self.lend_ciel_slot(target, cx);
             return;
@@ -1524,7 +1533,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn alerts_leave_the_native_scene_alone_and_the_agents_state_picks_it(cx: &mut TestAppContext) {
+    fn alerts_keep_the_native_scene_and_the_agents_state_picks_it(cx: &mut TestAppContext) {
         use gentle_core::ciel::{Alert, NativeScene};
         let space = Space::new("A".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, |ws, window, cx| {
@@ -1539,7 +1548,7 @@ mod tests {
             assert!(ws.ciel_page().is_none());
 
             // A failure, a decision, a covered window: the same scene, no
-            // page, nothing over it.
+            // page, no still.
             ws.panes.get_mut(&pane).unwrap().failures = 1;
             ws.sync_ciel(true, false, window, cx);
             ws.panes.get_mut(&pane).unwrap().needs_you = true;
@@ -1548,6 +1557,7 @@ mod tests {
             assert_eq!(same.entity_id(), scene.entity_id());
             assert!(ws.ciel_page().is_none());
             assert!(!ws.has_ciel_still());
+            let _ = crate::features::ciel::take_sounds_played_for_test(cx);
 
             // Exploring: Explorer, in a view of its own.
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Explorer;
@@ -1577,6 +1587,91 @@ mod tests {
             ws.sync_ciel(false, false, window, cx);
             assert!(ws.ciel_native().is_none());
         });
+    }
+
+    #[gpui::test]
+    fn the_native_scene_draws_the_alert_and_plays_its_imported_sound(cx: &mut TestAppContext) {
+        use gentle_core::ciel::Alert;
+        use gentle_core::scenes::alert::AlertKind;
+        use std::time::Duration;
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            crate::features::ciel::set_for_test(Placement::Left, cx);
+            crate::features::ciel::set_native_scenes_for_test(true, cx);
+            crate::features::ciel::set_sound_for_test(Alert::Failed, Some("failed.wav"), cx);
+            crate::features::ciel::set_sound_for_test(Alert::Warning, None, cx);
+            let _ = crate::features::ciel::take_sounds_played_for_test(cx);
+            let pane = file_tab(ws, "a.txt", window, cx);
+            ws.set_ciel_room(room(800.), cx);
+            ws.sync_ciel(true, false, window, cx);
+            let shown = |ws: &Workspace, cx: &gpui_kit::App| ws.ciel_native().unwrap().alert(cx);
+            assert_eq!(shown(ws, cx), None, "nothing to alert");
+
+            // A decision waits: the warning, for an hour; no sound imported
+            // for it, so none plays.
+            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.sync_ciel(true, false, window, cx);
+            let warning = shown(ws, cx).expect("the warning");
+            assert_eq!(warning.kind, AlertKind::Warning);
+            assert_eq!(warning.duration, Duration::from_secs(3600));
+            assert!(crate::features::ciel::take_sounds_played_for_test(cx).is_empty());
+
+            // Answered: it goes at once.
+            ws.panes.get_mut(&pane).unwrap().needs_you = false;
+            ws.sync_ciel(true, false, window, cx);
+            assert_eq!(shown(ws, cx), None, "answered");
+
+            // Waiting again, then a tool fails: the failure replaces the
+            // warning, for five seconds, and its imported sound plays once.
+            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.sync_ciel(true, false, window, cx);
+            assert_eq!(shown(ws, cx).unwrap().kind, AlertKind::Warning);
+            ws.panes.get_mut(&pane).unwrap().failures = 1;
+            ws.sync_ciel(true, false, window, cx);
+            let failed = shown(ws, cx).expect("the failure");
+            assert_eq!(failed.kind, AlertKind::Failed);
+            assert_eq!(failed.duration, Duration::from_secs(5));
+            assert_eq!(
+                crate::features::ciel::take_sounds_played_for_test(cx),
+                ["failed.wav"]
+            );
+            ws.sync_ciel(true, false, window, cx);
+            assert!(
+                crate::features::ciel::take_sounds_played_for_test(cx).is_empty(),
+                "once"
+            );
+
+            // Another scene: a new view, the same alert over it.
+            let before = ws.ciel_native().unwrap();
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
+            ws.sync_ciel(true, false, window, cx);
+            let after = ws.ciel_native().unwrap();
+            assert_ne!(after.entity_id(), before.entity_id());
+            assert_eq!(after.alert(cx), Some(failed));
+
+            // Another tab: the alert follows the focused pane, and goes.
+            file_tab(ws, "b.txt", window, cx);
+            ws.sync_ciel(true, false, window, cx);
+            assert_eq!(shown(ws, cx), None);
+            assert!(crate::features::ciel::take_sounds_played_for_test(cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn the_alert_overlay_draws_inside_the_native_block(cx: &mut TestAppContext) {
+        const ALERT: &str = crate::features::ciel::painter::ALERT_SELECTOR;
+        let folder = Folder::new();
+        let (workspace, mut cx) = drawn_as(cx, &folder, Placement::Left, true);
+        assert!(cx.debug_bounds(ALERT).is_none(), "no alert");
+        workspace.update_in(&mut cx, |ws, window, cx| {
+            let pane = file_tab(ws, "a.txt", window, cx);
+            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        let block = cx.debug_bounds(LEFT).expect("the block");
+        let overlay = cx.debug_bounds(ALERT).expect("the warning's overlay");
+        assert!(within(overlay, block), "{overlay:?} inside {block:?}");
     }
 
     #[gpui::test]

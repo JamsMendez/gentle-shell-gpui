@@ -41,6 +41,14 @@
 //! otherwise it holds its last frame. A block that isn't drawn asks for no
 //! frames. The view is cached where it is placed (`ScenePage`), so the
 //! window's other redraws reuse its last frame.
+//!
+//! An alert ([`SceneView::set_alert`]) draws its overlay
+//! (`gentle_core::scenes::alert::overlay`) over the scene with the same
+//! shape painting, keeping shapes of its own. While a failure shakes, the
+//! scene draws moved and scaled ([`Shake::apply`]) under no overlay, and
+//! its clock stands still ([`SceneClock`]): it resumes where it stopped.
+//! Frames keep coming while the alert shakes or reveals, even with reduced
+//! motion, so it never holds a shaken frame; the alert's end draws again.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -49,12 +57,14 @@ use std::hash::{Hash, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{
     MaskInk, PaintRun, RaphaelPacer, TurningMask, alpha_step, device_snap, paint_runs, rigid_turn,
     round_cap, segment_quad, stream_to_bake, turning_mask,
 };
+use gentle_core::scenes::alert::AlertKind;
+use gentle_core::scenes::alert::overlay::{AlertScene, Overlay, SceneClock, State};
 use gentle_core::scenes::kit::frame::{Frame, Op, Point as At, Rgb, Segment};
 use gentle_core::scenes::kit::raster::Bitmap;
 use gpui_kit::{
@@ -66,6 +76,8 @@ use gpui_kit::{
 
 #[cfg(doc)]
 use gentle_core::ciel::RAPHAEL_FPS;
+#[cfg(doc)]
+use gentle_core::scenes::alert::overlay::Shake;
 
 /// A native scene the painter draws: its frames and how its images bake.
 pub trait SceneModel: Default + 'static {
@@ -74,6 +86,9 @@ pub trait SceneModel: Default + 'static {
 
     /// The debug selector of the scene, where it draws.
     const SELECTOR: &'static str;
+
+    /// The scene under an alert, for the reach of its title.
+    const ALERT_SCENE: AlertScene;
 
     /// The display list at `ms` of scene time for a `width x height`
     /// logical-pixel frame shown at `scale_factor`.
@@ -87,6 +102,9 @@ pub trait SceneModel: Default + 'static {
     /// The pixels of `image` (straight RGBA).
     fn bake(image: &Self::Image) -> Bitmap;
 }
+
+/// The debug selector of the alert overlay, where it draws.
+pub const ALERT_SELECTOR: &str = "ciel-alert-overlay";
 
 /// Baked images kept at most (beside the streams). One size of a scene
 /// stamps about 50 over a minute; a resize brings others, and the least
@@ -172,11 +190,29 @@ impl Mask {
     }
 }
 
+/// An alert over a native scene: its kind, when it started and how long
+/// it lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneAlert {
+    pub kind: AlertKind,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
 /// A native scene in the Companion block.
 pub struct SceneView<S: SceneModel> {
     scene: S,
-    /// When the scene started: its clock is the milliseconds since.
+    /// When the view started: its clock is the milliseconds since.
     started: Instant,
+    /// The scene's time on that clock, held back by the alerts' shakes,
+    /// and the alert showing.
+    clock: SceneClock,
+    /// The alert showing ([`Self::set_alert`]).
+    alert: Option<SceneAlert>,
+    /// Draws again when the alert is over.
+    alert_end: Option<Task<()>>,
+    /// The overlay's polygon batches as last seen (as `kept`).
+    overlay_kept: Rc<RefCell<Vec<Option<Kept>>>>,
     /// The block's size as last laid out, in logical pixels.
     size: Rc<Cell<Option<(f32, f32)>>>,
     /// Frames drawn, for the image cache's least recently drawn.
@@ -204,6 +240,10 @@ impl<S: SceneModel> SceneView<S> {
         Self {
             scene: S::default(),
             started: Instant::now(),
+            clock: SceneClock::default(),
+            alert: None,
+            alert_end: None,
+            overlay_kept: Rc::default(),
             size: Rc::default(),
             drawn: 0,
             images: HashMap::new(),
@@ -229,6 +269,59 @@ impl<S: SceneModel> SceneView<S> {
             }
         }
         self.kept.borrow_mut().clear();
+        self.overlay_kept.borrow_mut().clear();
+    }
+
+    /// Show `alert` over the scene from `now` on (`None`: none). The same
+    /// alert again changes nothing; another replaces it, and what the last
+    /// one's shake held the scene back stays.
+    pub fn set_alert(&mut self, alert: Option<SceneAlert>, now: Instant, cx: &mut Context<Self>) {
+        if alert == self.alert {
+            return;
+        }
+        self.alert = alert;
+        let now_ms = self.ms_at(now);
+        let overlay = alert.map(|alert| {
+            Overlay::new(
+                alert.kind,
+                self.ms_at(alert.started),
+                alert.duration.as_secs_f64() * 1000.,
+            )
+        });
+        self.clock.set_alert(overlay, now_ms);
+        self.overlay_kept.borrow_mut().clear();
+        // With no frames asked for (reduced motion, a window that holds
+        // still), its end still draws.
+        self.alert_end = alert.map(|alert| {
+            let left = (alert.started + alert.duration).saturating_duration_since(now);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(left).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        });
+        cx.notify();
+    }
+
+    /// The alert over the scene, if one is set and not over at `ms`.
+    fn overlay_at(&self, ms: f64) -> Option<Overlay> {
+        self.clock.alert().filter(|overlay| !overlay.finished(ms))
+    }
+
+    /// The alert showing, for a test.
+    #[cfg(test)]
+    pub fn alert(&self) -> Option<SceneAlert> {
+        self.alert
+    }
+
+    /// The scene's time at `ms` of the view's clock.
+    pub fn scene_ms(&self, ms: f64) -> f64 {
+        self.clock.scene_ms(ms)
+    }
+
+    /// When the view started, for a test.
+    #[cfg(test)]
+    pub fn started(&self) -> Instant {
+        self.started
     }
 
     /// The images this view holds in GPUI's atlas: cached, and the newest
@@ -340,9 +433,17 @@ impl<S: SceneModel> SceneView<S> {
         }
     }
 
-    /// Milliseconds since the scene started: its clock.
+    /// Milliseconds since the view started: its clock.
     fn elapsed_ms(&self) -> f64 {
-        self.started.elapsed().as_secs_f64() * 1000.
+        self.ms_at(Instant::now())
+    }
+
+    /// `at` on the view's clock (negative before it started).
+    fn ms_at(&self, at: Instant) -> f64 {
+        match at.checked_duration_since(self.started) {
+            Some(since) => since.as_secs_f64() * 1000.,
+            None => -(self.started.duration_since(at).as_secs_f64() * 1000.),
+        }
     }
 
     /// Have the display's next refresh ask whether a new frame is due
@@ -377,10 +478,19 @@ impl<S: SceneModel> Render for SceneView<S> {
         let elapsed_ms = self.elapsed_ms();
         // Until the block is laid out once, an empty frame (0 x 0).
         let (width, height) = self.size.get().unwrap_or((0., 0.));
-        let frame = Rc::new(
-            self.scene
-                .frame(elapsed_ms, width, height, window.scale_factor()),
+        let mut frame = self.scene.frame(
+            self.scene_ms(elapsed_ms),
+            width,
+            height,
+            window.scale_factor(),
         );
+        let overlay = self.overlay_at(elapsed_ms);
+        if let Some(shake) = overlay.and_then(|overlay| overlay.shake(elapsed_ms)) {
+            shake.apply(&mut frame);
+        }
+        let frame = Rc::new(frame);
+        let overlay_frame = overlay
+            .map(|overlay| overlay.frame::<S::Image>(elapsed_ms, width, height, S::ALERT_SCENE));
         self.drawn += 1;
 
         let measured = self.size.clone();
@@ -433,8 +543,29 @@ impl<S: SceneModel> Render for SceneView<S> {
             };
             scene = scene.child(element);
         }
+        if let Some(overlay) = overlay_frame {
+            let ops = 0..overlay.ops.len();
+            scene = scene.child(
+                div()
+                    .debug_selector(|| ALERT_SELECTOR.into())
+                    .absolute()
+                    .inset_0()
+                    .child(shapes_element(
+                        Rc::new(overlay),
+                        ops,
+                        0,
+                        self.overlay_kept.clone(),
+                    )),
+            );
+        }
         self.evict(window);
-        if !cx.reduce_motion() && crate::shared::backdrop::window_lets_move(window, cx) {
+        // An alert that shakes or reveals runs to its end in any case.
+        let alert_moves = overlay.is_some_and(|overlay| {
+            matches!(overlay.state(elapsed_ms), State::Shaking | State::Revealing)
+        });
+        if alert_moves
+            || (!cx.reduce_motion() && crate::shared::backdrop::window_lets_move(window, cx))
+        {
             self.ask_refresh(window, cx);
         }
         scene
@@ -835,6 +966,37 @@ fn render_image(bitmap: &Bitmap) -> Option<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn the_scene_clock_stands_still_while_a_failure_shakes(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let view = cx.new(|_| SceneView::<super::super::raphael::Raphael>::new());
+        view.update(cx, |view, cx| {
+            let t0 = view.started();
+            assert_eq!(view.scene_ms(500.), 500., "no alert: the view's clock");
+            let failed = SceneAlert {
+                kind: AlertKind::Failed,
+                started: t0 + Duration::from_secs(1),
+                duration: Duration::from_secs(5),
+            };
+            view.set_alert(Some(failed), failed.started, cx);
+            assert_eq!(view.alert(), Some(failed));
+            // Shaking: frozen at the alert's start.
+            assert_eq!(view.scene_ms(1000.), 1000.);
+            assert_eq!(view.scene_ms(1100.), 1000.);
+            assert_eq!(view.scene_ms(1230.), 1000.);
+            // Then on from where it stopped, 230 ms behind.
+            assert_eq!(view.scene_ms(1240.), 1010.);
+            // The same alert again: nothing changes.
+            view.set_alert(Some(failed), t0 + Duration::from_secs(2), cx);
+            assert_eq!(view.scene_ms(2000.), 1770.);
+            // The alert goes: the scene stays 230 ms behind, no jump.
+            view.set_alert(None, t0 + Duration::from_secs(3), cx);
+            assert_eq!(view.alert(), None);
+            assert_eq!(view.scene_ms(3000.), 2770.);
+            assert_eq!(view.scene_ms(4000.), 3770.);
+        });
+    }
 
     #[test]
     fn a_baked_image_keeps_straight_alpha_in_gpuis_pixel_order() {

@@ -16,7 +16,9 @@
 //! picked in Configuration is copied into `ciel-sounds/` next to the app's
 //! `settings.json` (`failed.<ext>`, `warning.<ext>`), its name saved there
 //! (`cielFailedSound`, `cielWarningSound`), and served on the scene origin
-//! (`sounds/<kind>`), where the page plays it.
+//! (`sounds/<kind>`), where the page plays it; with the native scenes the
+//! app plays the file itself ([`play_sound`], through the alert player of
+//! `features::alerts`, which on Windows plays WAV only).
 //!
 //! The page's native view draws above GPUI, so it steps aside while
 //! something covers it; in its place the block draws the scene's still
@@ -29,9 +31,10 @@
 //! Idle ([`idle`]) while the agent waits, Explorer ([`explorer`]) while it
 //! only runs read-only tools, Raphael ([`raphael`]) while the model
 //! reasons (a thinking block streams), Processing ([`processing`]) for the
-//! rest of its turn ([`ciel::native_scene`]); no page, no still, no alert
-//! overlay and so no alert sound. The pages above stay, unused, for when
-//! it is off.
+//! rest of its turn ([`ciel::native_scene`]); no page and no still. The
+//! alert overlay draws natively over whichever scene shows
+//! ([`NativeView::set_alert`]) and its imported sound plays natively
+//! ([`play_sound`]). The pages above stay, unused, for when it is off.
 
 pub mod explorer;
 pub mod idle;
@@ -46,6 +49,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{self, Placement, Response, Scene};
 use gpui_kit::{
@@ -114,6 +118,37 @@ impl NativeView {
             NativeView::Idle(view) => view.update(cx, |view, _| view.release(window)),
             NativeView::Explorer(view) => view.update(cx, |view, _| view.release(window)),
             NativeView::Processing(view) => view.update(cx, |view, _| view.release(window)),
+        }
+    }
+
+    /// Draw `alert` (started at its instant) over the scene from `now` on;
+    /// `None`: no alert. The same alert again changes nothing.
+    pub fn set_alert(&self, alert: Option<(ciel::Alert, Instant)>, now: Instant, cx: &mut App) {
+        let alert = alert.map(|(alert, started)| painter::SceneAlert {
+            kind: alert.overlay_kind(),
+            started,
+            duration: Duration::from_millis(ciel::alert_ms(alert)),
+        });
+        match self {
+            NativeView::Raphael(view) => view.update(cx, |view, cx| view.set_alert(alert, now, cx)),
+            NativeView::Idle(view) => view.update(cx, |view, cx| view.set_alert(alert, now, cx)),
+            NativeView::Explorer(view) => {
+                view.update(cx, |view, cx| view.set_alert(alert, now, cx))
+            }
+            NativeView::Processing(view) => {
+                view.update(cx, |view, cx| view.set_alert(alert, now, cx))
+            }
+        }
+    }
+
+    /// The alert it draws, for a test.
+    #[cfg(test)]
+    pub fn alert(&self, cx: &App) -> Option<painter::SceneAlert> {
+        match self {
+            NativeView::Raphael(view) => view.read(cx).alert(),
+            NativeView::Idle(view) => view.read(cx).alert(),
+            NativeView::Explorer(view) => view.read(cx).alert(),
+            NativeView::Processing(view) => view.read(cx).alert(),
         }
     }
 
@@ -444,6 +479,41 @@ pub fn set_sound_for_test(alert: ciel::Alert, name: Option<&str>, cx: &mut App) 
     let mut sounds = cx.try_global::<CielSounds>().cloned().unwrap_or_default();
     *sounds.of(alert) = name.map(str::to_string);
     cx.set_global(sounds);
+}
+
+/// Play `alert`'s imported sound once (nothing when none is imported),
+/// natively: the native scenes have no page to play it. One sound plays
+/// at a time (one already playing: skipped). A test records the file
+/// asked for instead ([`take_sounds_played_for_test`]).
+pub fn play_sound(alert: ciel::Alert, cx: &mut App) {
+    let Some(name) = sound(alert, cx) else {
+        return;
+    };
+    #[cfg(test)]
+    {
+        cx.default_global::<SoundsPlayedForTest>().0.push(name);
+    }
+    #[cfg(not(test))]
+    {
+        let _ = cx;
+        if let Some(settings) = themes::store_path() {
+            crate::features::alerts::play_file(&sounds_dir(&settings).join(name));
+        }
+    }
+}
+
+/// The sounds a test asked [`play_sound`] for.
+#[cfg(test)]
+#[derive(Default)]
+struct SoundsPlayedForTest(Vec<String>);
+
+#[cfg(test)]
+impl Global for SoundsPlayedForTest {}
+
+/// The sound files [`play_sound`] was asked for since the last call.
+#[cfg(test)]
+pub fn take_sounds_played_for_test(cx: &mut App) -> Vec<String> {
+    std::mem::take(&mut cx.default_global::<SoundsPlayedForTest>().0)
 }
 
 /// Why a sound wasn't imported.
