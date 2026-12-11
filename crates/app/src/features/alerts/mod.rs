@@ -117,7 +117,14 @@ pub fn fire(alert: Alert, window_active: bool, cx: &mut gpui_kit::App) {
         return;
     }
     if let Some(sound) = policy.sound(alert) {
-        sound::play(sound.to_string());
+        // With the Companion in the task panel its alerts queue, and a
+        // notification's sound waits its turn behind them; elsewhere it is
+        // skipped while another sound plays, as before.
+        if crate::features::ciel::placement(cx) == gentle_core::ciel::Placement::Panel {
+            sound::play(sound.to_string());
+        } else {
+            sound::play_now(sound.to_string());
+        }
     }
     if !window_active {
         // Deferred: `fire` may run inside a window update. Each platform

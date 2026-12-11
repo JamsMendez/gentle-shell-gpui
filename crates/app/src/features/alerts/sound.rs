@@ -15,9 +15,9 @@ const PLAYBACK_TIMEOUT: Duration = Duration::from_millis(11_000);
 /// One playback at a time, like Gentle Shell's shared playback reservation.
 static PLAYING: AtomicBool = AtomicBool::new(false);
 
-/// Play `sound` now; while another sound plays, after it ([`queue`]): a
-/// notification's sound and a Companion alert's for the same moment are
-/// both heard, one after the other.
+/// Play `sound` now; while another sound plays, after it ([`queue`]): with
+/// the Companion in the task panel, a notification's sound and a Companion
+/// alert's for the same moment are both heard, one after the other.
 pub(super) fn play(sound: String) {
     play_with(sound, queue);
 }
@@ -79,8 +79,14 @@ pub(super) fn queue(sound: String) {
     let Some(queue) = queue else {
         return;
     };
-    if queue.try_send(sound).is_err() {
-        eprintln!("gentle-shell-gpui: an alert sound was dropped: too many waiting");
+    match queue.try_send(sound) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            eprintln!("gentle-shell-gpui: an alert sound was dropped: too many waiting");
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            eprintln!("gentle-shell-gpui: an alert sound was dropped: the queue stopped");
+        }
     }
 }
 

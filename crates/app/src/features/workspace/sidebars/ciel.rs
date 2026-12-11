@@ -1006,9 +1006,14 @@ mod tests {
             pane.failures = 2;
             pane.follow_alerts(was, t0 + Duration::from_secs(1), cx);
             assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
+            // Each failure keeps its alert up: 5.5 s in is still within it.
             let was = signals(pane);
             pane.failures = 3;
-            pane.follow_alerts(was, t0 + Duration::from_secs(7), cx);
+            pane.follow_alerts(was, t0 + Duration::from_millis(5_500), cx);
+            assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
+            let was = signals(pane);
+            pane.failures = 4;
+            pane.follow_alerts(was, t0 + Duration::from_secs(11), cx);
             assert_eq!(take_sounds_queued_for_test(), ["failed.wav"]);
             pane.failed_at = Some(t0);
 
@@ -1031,7 +1036,7 @@ mod tests {
             assert_eq!(super::ciel_sound(shows, cx), Some(Alert::Failed));
             let pane = ws.panes.get_mut(&hidden).unwrap();
             let was = signals(pane);
-            pane.failures = 4;
+            pane.failures = 5;
             pane.follow_alerts(was, later, cx);
             assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
             assert_eq!(
