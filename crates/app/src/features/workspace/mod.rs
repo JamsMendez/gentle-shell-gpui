@@ -312,7 +312,6 @@ impl Pane {
 
     /// The alert its own scene shows at `now`, with when it started: its
     /// agent's current state ([`gentle_core::ciel::pane_alert`]).
-    #[cfg_attr(not(test), allow(dead_code))]
     fn ciel_alert(
         &self,
         now: std::time::Instant,

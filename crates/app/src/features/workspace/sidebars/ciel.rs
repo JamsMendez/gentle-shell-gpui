@@ -40,8 +40,19 @@
 //! the followed alert draws natively over the scene (`NativeView::set_alert`; a scene change
 //! keeps it, a new alert replaces it) and its sound plays natively
 //! (`features::ciel::play_sound`).
+//!
+//! In the task panel with the native scenes, there is no one block: every
+//! agent pane of the shown tab whose task panel is drawn (only the zoomed
+//! one while a pane is zoomed) gets a scene of its own ([`PanelScene`]),
+//! picked by its own agent's state, with its own alert
+//! (`Pane::ciel_alert`: its agent's current state, so a failure that
+//! already played out doesn't show again) and its own [`PanelSlot`]. A pane
+//! that stops qualifying (another tab, closed, its panel hidden) gets its
+//! place taken back and its scene's images dropped. Their sounds are the
+//! panes' own (`Pane::follow_alerts`), never the block's.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -118,6 +129,22 @@ pub(in super::super) struct CielBlock {
     taking: bool,
     /// Asks, while the page exists, whether a still is due.
     stills: Option<Task<()>>,
+    /// The task panel's scenes, one per agent pane, with the native scenes
+    /// (none of the fields above are used then).
+    panels: HashMap<PaneId, PanelScene>,
+}
+
+/// An agent pane's own scene at the foot of its task panel.
+struct PanelScene {
+    /// The session its place is lent to.
+    session: Entity<SessionView>,
+    native: NativeView,
+    /// Its panel's cards area, its block and its composer, as laid out.
+    room: Measured,
+    block: Measured,
+    composer: Measured,
+    /// Its block's side this frame (at 100 %); `None` when it isn't drawn.
+    side: Option<f32>,
 }
 
 /// Milliseconds from `then` to `now`.
@@ -198,7 +225,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let placement = crate::features::ciel::placement(cx);
-        let target = (placement == Placement::Panel)
+        // A scene per agent pane: the one block below stays hidden.
+        let per_pane = placement == Placement::Panel && crate::features::ciel::native_scenes(cx);
+        if per_pane {
+            self.sync_ciel_panels(listed, concealed, window, cx);
+        } else {
+            self.release_ciel_panels(window, cx);
+        }
+        let target = (placement == Placement::Panel && !per_pane)
             .then(|| self.ciel_panel_session(cx))
             .flatten();
         if placement != self.ciel.placed {
@@ -316,6 +350,104 @@ impl Workspace {
             self.ciel.loaded_at = Some(Instant::now());
         }
         self.lend_ciel_slot(target, cx);
+    }
+
+    /// The task panel's scenes this frame, with the native scenes: one for
+    /// each agent pane of the shown tab whose task panel is drawn (the
+    /// zoomed one alone while a pane is zoomed), while `listed`; each with
+    /// its pane's scene and alert, and its session lent its own place. The
+    /// rest are taken back and their images dropped.
+    fn sync_ciel_panels(
+        &mut self,
+        listed: bool,
+        concealed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(before) = self.ciel.lent.take() {
+            // Lent by the one block: each pane gets its own instead.
+            before.update(cx, |before, cx| before.set_ciel_slot(None, cx));
+        }
+        let now = Instant::now();
+        let leaves = match self.tab() {
+            Some(tab) if listed => tab
+                .state
+                .zoomed_pane()
+                .map_or_else(|| tab.leaves(), |zoomed| vec![zoomed]),
+            _ => Vec::new(),
+        };
+        let wanted: Vec<_> = leaves
+            .into_iter()
+            .filter_map(|id| {
+                let pane = self.panes.get(&id)?;
+                let session = pane.session.clone()?;
+                session.read(cx).task_panel_shown().then(|| {
+                    let scene = gentle_core::ciel::native_scene(pane.scene);
+                    (id, session, scene, pane.ciel_alert(now))
+                })
+            })
+            .collect();
+        let gone: Vec<PaneId> = (self.ciel.panels.keys().copied())
+            .filter(|id| !wanted.iter().any(|(want, ..)| want == id))
+            .collect();
+        for id in gone {
+            if let Some(panel) = self.ciel.panels.remove(&id) {
+                Self::drop_panel_scene(panel, window, cx);
+            }
+        }
+        let rem = window.rem_size();
+        for (id, session, scene, alert) in wanted {
+            let panel = self.ciel.panels.entry(id).or_insert_with(|| PanelScene {
+                session: session.clone(),
+                native: NativeView::new(scene, cx),
+                room: Measured::default(),
+                block: Measured::default(),
+                composer: Measured::default(),
+                side: None,
+            });
+            if panel.session.entity_id() != session.entity_id() {
+                // Another agent in the pane: the last one gives its place back.
+                panel
+                    .session
+                    .update(cx, |before, cx| before.set_ciel_slot(None, cx));
+                panel.session = session.clone();
+            }
+            if panel.native.scene() != scene {
+                // Another scene: the last one's images leave the atlas.
+                panel.native.release(window, cx);
+                panel.native = NativeView::new(scene, cx);
+            }
+            panel.native.set_alert(alert, now, cx);
+            panel.side = fit(panel.room.get(), panel.side, rem, Placement::Panel);
+            if panel.side.is_none() {
+                panel.block.set(None);
+            }
+            let slot = PanelSlot {
+                room: panel.room.clone(),
+                block: panel.block.clone(),
+                composer: panel.composer.clone(),
+                shown: (panel.side).map(|side| (side, ScenePage::Native(panel.native.clone()))),
+                still: None,
+                concealed,
+            };
+            session.update(cx, |session, cx| session.set_ciel_slot(Some(slot), cx));
+        }
+    }
+
+    /// Take back every task panel's own scene: another placement, or the
+    /// web scenes.
+    fn release_ciel_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (_, panel) in self.ciel.panels.drain() {
+            Self::drop_panel_scene(panel, window, cx);
+        }
+    }
+
+    /// Take `panel`'s place back from its session and drop its images.
+    fn drop_panel_scene(panel: PanelScene, window: &mut Window, cx: &mut Context<Self>) {
+        panel.native.release(window, cx);
+        panel
+            .session
+            .update(cx, |session, cx| session.set_ciel_slot(None, cx));
     }
 
     /// Drop the scene's still and any still on its way: the page starts
@@ -681,10 +813,23 @@ impl Workspace {
         self.ciel.surface.clone()
     }
 
-    /// The native scene the block paints, if any.
+    /// The native scene the block paints, if any; in the task panel, the
+    /// focused pane's own.
     #[cfg(test)]
     pub(in super::super) fn ciel_native(&self) -> Option<NativeView> {
-        self.ciel.native.clone()
+        self.ciel
+            .native
+            .clone()
+            .or_else(|| self.ciel_panel_native(self.focused_pane()?))
+    }
+
+    /// The native scene pane `pane`'s task panel shows, if any.
+    #[cfg(test)]
+    pub(in super::super) fn ciel_panel_native(&self, pane: PaneId) -> Option<NativeView> {
+        self.ciel
+            .panels
+            .get(&pane)
+            .map(|panel| panel.native.clone())
     }
 
     /// A still of the scene showing, as if it was just taken.
@@ -1838,5 +1983,170 @@ mod tests {
         assert_eq!(cx.update(|_, cx| working.images_held(cx)), 0);
         assert!(cx.debug_bounds(PROCESSING).is_none());
         assert!(cx.debug_bounds(RAPHAEL).is_some());
+    }
+
+    /// The pane of `session`.
+    fn pane_of(ws: &Workspace, session: &Entity<crate::features::session::SessionView>) -> PaneId {
+        *ws.panes
+            .iter()
+            .find(|(_, pane)| pane.session.as_ref() == Some(session))
+            .expect("its pane")
+            .0
+    }
+
+    /// An agent's pane and its session.
+    type AgentPane = (PaneId, Entity<crate::features::session::SessionView>);
+
+    /// Two agents split side by side in one tab, both with a task, the
+    /// scene placed in the task panel as native scenes.
+    fn split_agents(
+        cx: &mut TestAppContext,
+        folder: &Folder,
+    ) -> (Entity<Workspace>, VisualTestContext, [AgentPane; 2]) {
+        let (workspace, mut cx, first) = drawn_agent_as(cx, folder, Placement::Panel, 2400., true);
+        let dir = folder.0.clone();
+        let second = workspace.update_in(&mut cx, |ws, window, cx| {
+            let session = cx.new(|cx| {
+                crate::features::session::SessionView::new(dir.clone(), None, window, cx, false)
+            });
+            session.update(cx, |session, cx| {
+                session.apply_todo(
+                    vec![gentle_core::tools::TodoTask {
+                        title: "Split".into(),
+                        status: "in_progress".into(),
+                        note: None,
+                    }],
+                    cx,
+                )
+            });
+            let id = ws.agent_pane(session.clone(), dir, None, window, cx);
+            let focused = ws.focused_pane().unwrap();
+            ws.split_built_pane(
+                focused,
+                id,
+                super::super::super::SplitAxis::Horizontal,
+                false,
+                window,
+                cx,
+            );
+            session
+        });
+        redraw_more(&mut cx);
+        let panes = workspace.read_with(&cx, |ws, _| {
+            [
+                (pane_of(ws, &first), first.clone()),
+                (pane_of(ws, &second), second.clone()),
+            ]
+        });
+        (workspace, cx, panes)
+    }
+
+    #[gpui::test]
+    fn in_the_task_panel_each_split_agent_shows_its_own_scene(cx: &mut TestAppContext) {
+        use gentle_core::ciel::NativeScene;
+        let folder = Folder::new();
+        let (workspace, mut cx, [(a, first), (b, second)]) = split_agents(cx, &folder);
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&a).unwrap().scene = Scene::Explorer;
+            ws.panes.get_mut(&b).unwrap().scene = Scene::Processing;
+            cx.notify();
+        });
+        redraw_more(&mut cx);
+        let views = workspace.read_with(&cx, |ws, _| {
+            [ws.ciel_panel_native(a), ws.ciel_panel_native(b)]
+        });
+        let [Some(one), Some(two)] = views else {
+            panic!(
+                "a scene for each agent: {views:?}",
+                views = views.map(|v| v.is_some())
+            );
+        };
+        assert_eq!(one.scene(), NativeScene::Explorer);
+        assert_eq!(two.scene(), NativeScene::Processing);
+        first.read_with(&cx, |s, _| {
+            assert_eq!(s.ciel_shown(), Some(one.entity_id()))
+        });
+        second.read_with(&cx, |s, _| {
+            assert_eq!(s.ciel_shown(), Some(two.entity_id()))
+        });
+        assert!(cx.update(|_, cx| one.images_held(cx)) > 0, "it drew");
+        assert!(cx.update(|_, cx| two.images_held(cx)) > 0, "it drew");
+    }
+
+    #[gpui::test]
+    fn each_split_agents_scene_shows_its_own_current_alert(cx: &mut TestAppContext) {
+        use gentle_core::scenes::alert::AlertKind;
+        use std::time::{Duration, Instant};
+        let folder = Folder::new();
+        let (workspace, mut cx, [(a, _), (b, _)]) = split_agents(cx, &folder);
+        let now = Instant::now();
+        workspace.update(&mut cx, |ws, cx| {
+            // A failure that played out, and a decision still waiting.
+            let failed = ws.panes.get_mut(&a).unwrap();
+            failed.failures = 1;
+            failed.failed_at = now.checked_sub(Duration::from_secs(6));
+            let waits = ws.panes.get_mut(&b).unwrap();
+            waits.needs_you = true;
+            waits.waiting_since = Some(now);
+            cx.notify();
+        });
+        redraw_more(&mut cx);
+        let alerts = workspace.read_with(&cx, |ws, cx| {
+            [a, b].map(|id| {
+                ws.ciel_panel_native(id)
+                    .map(|view| view.alert(cx).map(|a| a.kind))
+            })
+        });
+        assert_eq!(alerts, [Some(None), Some(Some(AlertKind::Warning))]);
+
+        // A fresh failure: its own pane shows it.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&a).unwrap().failed_at = Some(Instant::now());
+            cx.notify();
+        });
+        redraw_more(&mut cx);
+        let kind = workspace.read_with(&cx, |ws, cx| {
+            ws.ciel_panel_native(a)
+                .and_then(|view| view.alert(cx))
+                .map(|a| a.kind)
+        });
+        assert_eq!(kind, Some(AlertKind::Failed));
+    }
+
+    #[gpui::test]
+    fn another_tab_takes_back_the_split_agents_scenes(cx: &mut TestAppContext) {
+        let folder = Folder::new();
+        let (workspace, mut cx, [(a, first), (b, second)]) = split_agents(cx, &folder);
+        let views = workspace.read_with(&cx, |ws, _| {
+            [ws.ciel_panel_native(a), ws.ciel_panel_native(b)].map(Option::unwrap)
+        });
+        let other = agent_tab(&workspace, &folder, "Another task", &mut cx);
+        redraw_more(&mut cx);
+        first.read_with(&cx, |s, _| assert!(!s.has_ciel_slot()));
+        second.read_with(&cx, |s, _| assert!(!s.has_ciel_slot()));
+        other.read_with(&cx, |s, _| assert!(s.ciel_shown().is_some()));
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.ciel_panel_native(a).is_none());
+            assert!(ws.ciel_panel_native(b).is_none());
+        });
+        for view in &views {
+            assert_eq!(cx.update(|_, cx| view.images_held(cx)), 0, "released");
+        }
+
+        // In a sidebar: one block, the focused agent's, and no slots.
+        workspace.update_in(&mut cx, |ws, window, cx| {
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            ws.activate(0, window, cx)
+        });
+        cx.update(|_, cx| crate::features::ciel::set_for_test(Placement::Left, cx));
+        redraw_more(&mut cx);
+        for session in [&first, &second, &other] {
+            session.read_with(&cx, |s, _| assert!(!s.has_ciel_slot()));
+        }
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.ciel_native().is_some(), "one block");
+            assert!(ws.ciel_panel_native(a).is_none());
+            assert!(ws.ciel_panel_native(b).is_none());
+        });
     }
 }
