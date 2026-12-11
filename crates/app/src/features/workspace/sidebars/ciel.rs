@@ -32,7 +32,8 @@
 //! With `NATIVE_SCENES` on (as it ships now), the block paints a native
 //! scene (`features::ciel::NativeView`) in the page's place, in the same
 //! place and size: the one `native_scene` picks for the scene above (Idle
-//! while the agent waits, Raphael while it works), a new view when it
+//! while the agent waits, Explorer while it only runs read-only tools,
+//! Raphael while it works otherwise), a new view when it
 //! changes, the last one's images dropped. No web view, no still, and the
 //! alert is still followed but nothing shows or plays it.
 
@@ -1436,6 +1437,7 @@ mod tests {
 
     const IDLE: &str = crate::features::ciel::idle::SELECTOR;
     const RAPHAEL: &str = crate::features::ciel::raphael::SELECTOR;
+    const EXPLORER: &str = crate::features::ciel::explorer::SELECTOR;
 
     /// The native scene paints inside `block`, with no page and no still:
     /// the Idle one, as the agent waits.
@@ -1538,18 +1540,20 @@ mod tests {
             assert!(ws.ciel_page().is_none());
             assert!(!ws.has_ciel_still());
 
-            // Exploring shows Idle too (until the Explorer scene is native).
+            // Exploring: Explorer, in a view of its own.
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Explorer;
             ws.sync_ciel(true, false, window, cx);
-            let same = ws.ciel_native().expect("still shown");
-            assert_eq!(same.entity_id(), scene.entity_id());
+            let exploring = ws.ciel_native().expect("the exploring scene");
+            assert_eq!(exploring.scene(), NativeScene::Explorer);
+            assert_ne!(exploring.entity_id(), scene.entity_id());
+            assert!(ws.ciel_page().is_none());
 
             // Working: Raphael, in a view of its own.
             ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
             ws.sync_ciel(true, false, window, cx);
             let working = ws.ciel_native().expect("the working scene");
             assert_eq!(working.scene(), NativeScene::Raphael);
-            assert_ne!(working.entity_id(), scene.entity_id());
+            assert_ne!(working.entity_id(), exploring.entity_id());
             assert!(ws.ciel_page().is_none());
 
             // Hidden: it goes.
@@ -1600,5 +1604,35 @@ mod tests {
         assert_ne!(again.entity_id(), idle.entity_id());
         assert_eq!(cx.update(|_, cx| raphael.images_held(cx)), 0);
         assert!(cx.debug_bounds(IDLE).is_some());
+
+        // Exploring: the Explorer scene, and the new Idle's images go.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Explorer;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        let explorer = workspace
+            .read_with(&cx, |ws, _| ws.ciel_native())
+            .expect("the Explorer scene");
+        assert_eq!(explorer.scene(), NativeScene::Explorer);
+        let block = cx.debug_bounds(LEFT).expect("the block");
+        let scene = cx.debug_bounds(EXPLORER).expect("Explorer draws");
+        assert!(within(scene, block), "{scene:?} inside {block:?}");
+        assert!(cx.debug_bounds(IDLE).is_none());
+        assert_eq!(cx.update(|_, cx| again.images_held(cx)), 0, "Idle's went");
+        assert!(cx.update(|_, cx| explorer.images_held(cx)) > 0, "it drew");
+
+        // Working: Raphael again, and Explorer's images go.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.panes.get_mut(&pane).unwrap().scene = Scene::Processing;
+            cx.notify();
+        });
+        redraw(&mut cx);
+        let working = workspace
+            .read_with(&cx, |ws, _| ws.ciel_native())
+            .expect("the Raphael scene again");
+        assert_eq!(working.scene(), NativeScene::Raphael);
+        assert_eq!(cx.update(|_, cx| explorer.images_held(cx)), 0);
+        assert!(cx.debug_bounds(EXPLORER).is_none());
     }
 }

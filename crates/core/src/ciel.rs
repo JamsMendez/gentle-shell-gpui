@@ -107,17 +107,17 @@ pub enum NativeScene {
     Raphael,
     /// [`crate::scenes::idle`].
     Idle,
+    /// [`crate::scenes::explorer`].
+    Explorer,
 }
 
 /// The native scene shown for an agent's [`Scene`] ([`scene_for`]): Idle
-/// while it waits, Raphael while it works, in place of Processing (not
-/// native yet).
+/// while it waits, Explorer while it only runs read-only tools, Raphael
+/// while it works otherwise, in place of Processing (not native yet).
 pub fn native_scene(scene: Scene) -> NativeScene {
     match scene {
         Scene::Idle => NativeScene::Idle,
-        // T13 (ciel-raphael-native) ports the Explorer scene; until then
-        // an agent that only explores shows the Idle scene.
-        Scene::Explorer => NativeScene::Idle,
+        Scene::Explorer => NativeScene::Explorer,
         Scene::Processing => NativeScene::Raphael,
     }
 }
@@ -1720,8 +1720,7 @@ mod tests {
     fn the_native_scene_follows_what_the_agent_does() {
         assert_eq!(native_scene(Scene::Idle), NativeScene::Idle);
         assert_eq!(native_scene(Scene::Processing), NativeScene::Raphael);
-        // Until the Explorer scene is native.
-        assert_eq!(native_scene(Scene::Explorer), NativeScene::Idle);
+        assert_eq!(native_scene(Scene::Explorer), NativeScene::Explorer);
         let waiting = AgentActivity::default();
         assert_eq!(native_scene(scene_for(&waiting)), NativeScene::Idle);
         let working = AgentActivity {
@@ -1730,6 +1729,12 @@ mod tests {
             exploring_tools: 0,
         };
         assert_eq!(native_scene(scene_for(&working)), NativeScene::Raphael);
+        let exploring = AgentActivity {
+            turn_running: true,
+            running_tools: 1,
+            exploring_tools: 1,
+        };
+        assert_eq!(native_scene(scene_for(&exploring)), NativeScene::Explorer);
     }
 
     fn close(a: f64, b: f64) {

@@ -26,11 +26,13 @@
 //!
 //! While [`ciel::NATIVE_SCENES`] is on (as it ships now), the block
 //! paints a native scene instead ([`NativeView`], drawn by [`painter`]):
-//! Idle ([`idle`]) while the agent waits, Raphael ([`raphael`]) while it
-//! works ([`ciel::native_scene`]); no page, no still, no alert overlay
+//! Idle ([`idle`]) while the agent waits, Explorer ([`explorer`]) while it
+//! only runs read-only tools, Raphael ([`raphael`]) while it works
+//! otherwise ([`ciel::native_scene`]); no page, no still, no alert overlay
 //! and so no alert sound. The pages above stay, unused, for when it is
 //! off.
 
+pub mod explorer;
 pub mod idle;
 pub mod painter;
 pub mod raphael;
@@ -62,6 +64,7 @@ pub type Measured = Rc<Cell<Option<Bounds<Pixels>>>>;
 pub enum NativeView {
     Raphael(Entity<raphael::RaphaelView>),
     Idle(Entity<idle::IdleView>),
+    Explorer(Entity<explorer::ExplorerView>),
 }
 
 impl NativeView {
@@ -72,6 +75,9 @@ impl NativeView {
                 NativeView::Raphael(cx.new(|_| raphael::RaphaelView::new()))
             }
             ciel::NativeScene::Idle => NativeView::Idle(cx.new(|_| idle::IdleView::new())),
+            ciel::NativeScene::Explorer => {
+                NativeView::Explorer(cx.new(|_| explorer::ExplorerView::new()))
+            }
         }
     }
 
@@ -80,6 +86,7 @@ impl NativeView {
         match self {
             NativeView::Raphael(_) => ciel::NativeScene::Raphael,
             NativeView::Idle(_) => ciel::NativeScene::Idle,
+            NativeView::Explorer(_) => ciel::NativeScene::Explorer,
         }
     }
 
@@ -87,6 +94,7 @@ impl NativeView {
         match self {
             NativeView::Raphael(view) => view.entity_id(),
             NativeView::Idle(view) => view.entity_id(),
+            NativeView::Explorer(view) => view.entity_id(),
         }
     }
 
@@ -96,6 +104,7 @@ impl NativeView {
         match self {
             NativeView::Raphael(view) => view.update(cx, |view, _| view.release(window)),
             NativeView::Idle(view) => view.update(cx, |view, _| view.release(window)),
+            NativeView::Explorer(view) => view.update(cx, |view, _| view.release(window)),
         }
     }
 
@@ -105,6 +114,7 @@ impl NativeView {
         match self {
             NativeView::Raphael(view) => view.read(cx).images_held(),
             NativeView::Idle(view) => view.read(cx).images_held(),
+            NativeView::Explorer(view) => view.read(cx).images_held(),
         }
     }
 
@@ -112,6 +122,7 @@ impl NativeView {
         match self {
             NativeView::Raphael(view) => view.into(),
             NativeView::Idle(view) => view.into(),
+            NativeView::Explorer(view) => view.into(),
         }
     }
 }
@@ -123,6 +134,7 @@ impl IntoElement for NativeView {
         match self {
             NativeView::Raphael(view) => view.into_any_element(),
             NativeView::Idle(view) => view.into_any_element(),
+            NativeView::Explorer(view) => view.into_any_element(),
         }
     }
 }
