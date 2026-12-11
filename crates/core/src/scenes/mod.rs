@@ -5,4 +5,5 @@
 pub mod explorer;
 pub mod idle;
 pub mod kit;
+pub mod processing;
 pub mod raphael;
