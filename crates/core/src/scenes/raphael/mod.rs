@@ -130,7 +130,15 @@ impl Scene {
         glyph_rings::draw_glyph_rings(&mut builder, &rings, clock.progress);
 
         hexadecagon::draw_golden_hexadecagon(&mut builder, clock.progress, clock.pulse);
-        rays::draw_perspective_rays(&mut builder, &self.rays, clock.phase);
+        let centre = builder.centre();
+        rays::draw_perspective_rays(
+            &mut builder,
+            &self.rays,
+            clock.phase,
+            centre,
+            MINI_SCENE_ZOOM,
+            &central_core::RAPHAEL_GLOW,
+        );
         central_core::draw_central_core(&mut builder, clock.phase, clock.pulse);
         builder.finish()
     }

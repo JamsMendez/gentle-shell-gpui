@@ -10,7 +10,9 @@
 //! [`ImageId::CoreLight`] stamp ([`core_light_bake`]), since GPUI has no
 //! additive blending. Each glare streak's linear gradient becomes
 //! [`CENTRAL_CORE_GLARE_PIECES`] butt pieces of stepped alpha; a glowing
-//! line's `shadowBlur` becomes [`GLOW_FALLBACK_LAYERS`].
+//! line's `shadowBlur` becomes [`GLOW_FALLBACK_LAYERS`]
+//! ([`kit::glow`](crate::scenes::kit::glow), shared with Processing, as are
+//! the spokes, [`draw_central_core_spokes`]).
 
 use super::frame::{
     FrameBuilder, ImageId, LineCap, Rgb, SceneLine, ScenePoint, WALLPAPER_DISC_GLOW_RADIUS,
@@ -21,7 +23,11 @@ use super::{MINI_SCENE_ZOOM, TAU};
 use crate::scenes::kit::edge_fade::{
     edge_fade_profile, radial_edge_fade_ratio, radial_edge_fade_step,
 };
-use crate::scenes::kit::math::{clamp01, mix, normal_cdf};
+use crate::scenes::kit::frame::FrameBuilder as SceneBuilder;
+pub use crate::scenes::kit::glow::{
+    GLOW_FALLBACK_LAYERS, GlowStyle, draw_glow_segments, glow_fallback_strokes, line_shadow,
+};
+use crate::scenes::kit::math::{clamp01, mix};
 
 pub const CENTRAL_CORE_PROMINENT_RAY_COUNT: usize = 9;
 pub const CENTRAL_CORE_MINOR_RAY_COUNT: usize = 9;
@@ -37,6 +43,13 @@ pub const CENTRAL_RAY_OPACITY: f64 = 0.52;
 /// `rgba(255,208,110,0.92)`.
 pub const CENTRAL_RAY_GLOW_COLOR: (Rgb, f64) = (Rgb::new(255, 208, 110), 0.92);
 pub const CENTRAL_RAY_GLOW_BLUR: f64 = 6.0;
+/// Raphael's glowing lines: `CENTRAL_RAY_STROKE_COLOR` with
+/// `CENTRAL_RAY_GLOW_COLOR`, widths and blurs as given (no `structurePx`).
+pub const RAPHAEL_GLOW: GlowStyle = GlowStyle {
+    stroke: CENTRAL_RAY_STROKE_COLOR,
+    glow: CENTRAL_RAY_GLOW_COLOR,
+    structure_scale: None,
+};
 pub const CENTRAL_CORE_MINOR_RAY_FACTOR: f64 = 2.15;
 /// The minor spokes' `drawGlowSegments(minorSegments, 0.70, 0.22, 5)`.
 pub const CENTRAL_CORE_MINOR_RAY_LINE_WIDTH: f64 = 0.70;
@@ -80,13 +93,6 @@ pub const CENTRAL_CORE_GLARE_FADE_STOPS: [(f64, f64); 5] = [
 
 /// Native only: pieces of stepped alpha each glare streak is drawn as.
 pub const CENTRAL_CORE_GLARE_PIECES: usize = 10;
-/// Native only: the `shadowBlur` fallback of a glowing line, nested wider
-/// and fainter strokes under it, widest first. Each entry is the outer edge
-/// of one band of the canvas shadow, as its distance past the stroke's half
-/// width in sigmas of the shadow's Gaussian (`blur / 2`); each band takes
-/// the shadow's mean across it ([`glow_fallback_strokes`]), so together
-/// they step down like the JS glow, within about 0.02 alpha.
-pub const GLOW_FALLBACK_LAYERS: [f64; 4] = [2.6, 1.6, 0.95, 0.4];
 /// Native compensation for `lighter`: the core light is baked per step of
 /// this ratio of the hot disc's `shadowBlur` over its radius on screen. The
 /// core radius breathes by under two steps, so a pulse's nine levels need
@@ -313,54 +319,6 @@ pub fn core_light_bake(level: u8, size_step: i16) -> CoreLightBake {
     }
 }
 
-/// The canvas shadow of a straight stroke of `half_width` pixels across it,
-/// `x` pixels from its centre line: the stroke blurred with a Gaussian of
-/// `sigma`, per unit of shadow alpha.
-pub fn line_shadow(x: f64, half_width: f64, sigma: f64) -> f64 {
-    if sigma <= 0.0 {
-        return if x.abs() <= half_width { 1.0 } else { 0.0 };
-    }
-    normal_cdf((x + half_width) / sigma) - normal_cdf((x - half_width) / sigma)
-}
-
-/// The mean of [`line_shadow`] for `x` from `from` to `to`.
-fn line_shadow_mean(from: f64, to: f64, half_width: f64, sigma: f64) -> f64 {
-    if sigma <= 0.0 || to <= from {
-        return line_shadow((from + to) / 2.0, half_width, sigma);
-    }
-    // The integral of the normal distribution function: t P(t) + p(t).
-    let integral = |t: f64| t * normal_cdf(t) + (-t * t / 2.0).exp() / TAU.sqrt();
-    let at =
-        |x: f64| sigma * (integral((x + half_width) / sigma) - integral((x - half_width) / sigma));
-    (at(to) - at(from)) / (to - from)
-}
-
-/// The strokes, widest first, that draw the `shadowBlur` of a line
-/// `width_px` wide (final pixels) whose shadow alpha is `alpha` (line alpha
-/// times shadow colour alpha), as `(width_px, alpha)`: one per
-/// [`GLOW_FALLBACK_LAYERS`] band, each alpha chosen so the bands stacked
-/// with alpha-over reach the shadow's mean across the band, which keeps the
-/// glow's light.
-pub fn glow_fallback_strokes(
-    width_px: f64,
-    blur_px: f64,
-    alpha: f64,
-) -> [(f64, f64); GLOW_FALLBACK_LAYERS.len()] {
-    let half_width = width_px / 2.0;
-    let sigma = blur_px / 2.0;
-    let mut below = 0.0;
-    std::array::from_fn(|i| {
-        let outer = GLOW_FALLBACK_LAYERS[i];
-        let inner = GLOW_FALLBACK_LAYERS.get(i + 1).copied().unwrap_or(0.0);
-        let (from, to) = (half_width + inner * sigma, half_width + outer * sigma);
-        let target = (alpha * line_shadow_mean(from, to, half_width, sigma)).clamp(0.0, 0.999);
-        // Over what the wider strokes already lay: 1 - (1 - below)(1 - a).
-        let layer = (1.0 - (1.0 - target) / (1.0 - below)).max(0.0);
-        below = target.max(below);
-        (2.0 * (half_width + outer * sigma), layer)
-    })
-}
-
 /// `opticalCycle`: the phase as a fraction of a turn.
 pub fn optical_cycle(phase: f64) -> f64 {
     let cycle = phase / TAU;
@@ -438,40 +396,6 @@ pub fn gradient_alpha(stops: &[(f64, f64)], t: f64) -> f64 {
         })
 }
 
-/// `drawGlowSegments` (mini): the glow fallback layers, then the line, in
-/// `CENTRAL_RAY_STROKE_COLOR` with round caps.
-pub fn draw_glow_segments(
-    builder: &mut FrameBuilder,
-    lines: &[(ScenePoint, ScenePoint)],
-    width: f64,
-    alpha: f64,
-    blur: f64,
-) {
-    let (glow_color, glow_alpha) = CENTRAL_RAY_GLOW_COLOR;
-    let zoom = builder.zoom();
-    let with_alpha = |alpha: f64| -> Vec<SceneLine> {
-        lines
-            .iter()
-            .map(|&(from, to)| SceneLine { from, to, alpha })
-            .collect()
-    };
-    // `shadowBlur` is not zoomed: the bands are laid out in final pixels.
-    for (width_px, layer_alpha) in glow_fallback_strokes(width * zoom, blur, alpha * glow_alpha) {
-        builder.segments(
-            glow_color,
-            width_px / zoom,
-            LineCap::Round,
-            &with_alpha(layer_alpha),
-        );
-    }
-    builder.segments(
-        CENTRAL_RAY_STROKE_COLOR,
-        width,
-        LineCap::Round,
-        &with_alpha(alpha),
-    );
-}
-
 /// `paintRadialGlowLayer`: a radial-gradient disc of scene `radius` at the
 /// centre, with the edge fade folded in when it reaches the fade.
 fn paint_radial_glow_layer(builder: &mut FrameBuilder, gradient: RadialGradient, radius: f64) {
@@ -523,13 +447,22 @@ fn draw_core_glare_streaks(builder: &mut FrameBuilder, r: f64, phase: f64, flare
     );
 }
 
-/// `drawCentralCore`.
-pub fn draw_central_core(builder: &mut FrameBuilder, phase: f64, pulse: f64) {
+/// The spokes of `drawCentralCore`: the prominent spokes, then the minor
+/// ones, each batch as [`draw_glow_segments`] in `style`, around `centre`
+/// (scene units; the prominent spokes stop short of the unzoomed frame's
+/// edge, `viewportSafeRayLength`). The core radius follows the builder's
+/// short side. Nothing on an empty frame.
+pub fn draw_central_core_spokes<I>(
+    builder: &mut SceneBuilder<I>,
+    centre: ScenePoint,
+    phase: f64,
+    style: &GlowStyle,
+) {
     let min_d = builder.min_side();
     if min_d <= 0.0 {
         return;
     }
-    let (cx, cy) = builder.centre();
+    let (cx, cy) = centre;
     let (width, height) = (builder.width(), builder.height());
     let r = min_d * normalized_central_core_radius(phase);
     let spoke = |a: f64, inner: f64, length: f64| {
@@ -558,6 +491,7 @@ pub fn draw_central_core(builder: &mut FrameBuilder, phase: f64, pulse: f64) {
         .collect();
     draw_glow_segments(
         builder,
+        style,
         &prominent,
         CENTRAL_RAY_LINE_WIDTH,
         CENTRAL_RAY_OPACITY,
@@ -573,11 +507,23 @@ pub fn draw_central_core(builder: &mut FrameBuilder, phase: f64, pulse: f64) {
         .collect();
     draw_glow_segments(
         builder,
+        style,
         &minor,
         CENTRAL_CORE_MINOR_RAY_LINE_WIDTH,
         CENTRAL_CORE_MINOR_RAY_OPACITY,
         CENTRAL_CORE_MINOR_RAY_GLOW_BLUR,
     );
+}
+
+/// `drawCentralCore`.
+pub fn draw_central_core(builder: &mut FrameBuilder, phase: f64, pulse: f64) {
+    let min_d = builder.min_side();
+    if min_d <= 0.0 {
+        return;
+    }
+    let (cx, cy) = builder.centre();
+    let r = min_d * normalized_central_core_radius(phase);
+    draw_central_core_spokes(builder, (cx, cy), phase, &RAPHAEL_GLOW);
 
     let flare = central_core_flare_envelope(pulse);
     let bloom_outer = r * CENTRAL_CORE_BLOOM_OUTER_RADIUS_FACTOR * flare;
@@ -831,7 +777,7 @@ mod tests {
             let mut builder =
                 FrameBuilder::new(400.0, 400.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
             let line = ((170.0, 200.0), (230.0, 200.0));
-            draw_glow_segments(&mut builder, &[line], width, alpha, blur);
+            draw_glow_segments(&mut builder, &RAPHAEL_GLOW, &[line], width, alpha, blur);
             let ops = builder.finish().ops;
             let (glow, stroke) = ops.split_at(ops.len() - 1);
             assert!(

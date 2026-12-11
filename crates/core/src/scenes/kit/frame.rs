@@ -65,10 +65,12 @@ pub enum LineCap {
 pub enum Op<I> {
     /// Filled circles, one colour, alpha per circle.
     Circles { color: Rgb, circles: Vec<Circle> },
-    /// Filled polygons, one colour and alpha for the whole batch. Every
-    /// polygon is convex (a triangle fan from its first vertex fills it);
-    /// where polygons of one batch overlap, the batch is meant to be filled
-    /// once, as the JS nonzero `fill()` of one path does.
+    /// Filled polygons, one colour and alpha for the whole batch, filled
+    /// once as one path with the nonzero rule, as the JS `fill()` of one
+    /// path does: where polygons of one batch overlap, they fill once.
+    /// A polygon may be non-convex or self-intersecting (a folding band's
+    /// quad turning edge-on); the app's painter tessellates every batch
+    /// with `FillRule::NonZero`.
     Polygons {
         color: Rgb,
         alpha: f32,

@@ -2,13 +2,16 @@
 //! (`sphere.js`, one seed per index) and `drawPerspectiveRays` with
 //! `perspectiveRayStart` / `perspectiveRayEndpoint` / `visibleCanvasBounds`
 //! (`layers.js`). Each ray turns on its own, alternating direction.
+//! Processing draws the same rays (same seeds) about its own centre and
+//! zoom, in its own colours ([`draw_perspective_rays`] takes all three).
 
+use super::TAU;
 use super::central_core::{
     CENTRAL_CORE_RAY_INNER_RADIUS_FACTOR, CENTRAL_RAY_GLOW_BLUR, CENTRAL_RAY_LINE_WIDTH,
-    CENTRAL_RAY_OPACITY, draw_glow_segments, normalized_central_core_radius,
+    CENTRAL_RAY_OPACITY, GlowStyle, draw_glow_segments, normalized_central_core_radius,
 };
-use super::frame::{FrameBuilder, ScenePoint};
-use super::{MINI_SCENE_ZOOM, TAU};
+use super::frame::ScenePoint;
+use crate::scenes::kit::frame::FrameBuilder;
 use crate::scenes::kit::math::{Mulberry32, fract};
 
 pub const FOREGROUND_INCLINED_RAY_COUNT: usize = 48;
@@ -123,25 +126,34 @@ pub fn perspective_ray_endpoint(
     (centre.0 + dx * length, centre.1 + dy * length)
 }
 
-/// `drawPerspectiveRays`: every ray as one glowing line batch.
-pub fn draw_perspective_rays(builder: &mut FrameBuilder, rays: &[InclinedRay], phase: f64) {
-    let centre = builder.centre();
+/// `drawPerspectiveRays`: every ray from `centre` (scene units) to the
+/// edge of the frame as seen at `zoom` (`visibleCanvasBounds`), as one
+/// glowing line batch in `style`. Raphael passes the frame centre and
+/// `MINI_SCENE_ZOOM`: the JS passes the default `viewZoom` (1) there,
+/// which reaches past the frame, while `MINI_SCENE_ZOOM` ends at the frame
+/// edge; both are beyond the edge fade, so the visible ray is the same.
+pub fn draw_perspective_rays<I>(
+    builder: &mut FrameBuilder<I>,
+    rays: &[InclinedRay],
+    phase: f64,
+    centre: ScenePoint,
+    zoom: f64,
+    style: &GlowStyle,
+) {
     let (width, height, min_d) = (builder.width(), builder.height(), builder.min_side());
     let lines: Vec<(ScenePoint, ScenePoint)> = rays
         .iter()
         .map(|ray| {
             (
                 perspective_ray_start(centre, min_d, phase, ray),
-                // The JS passes the default `viewZoom` (1) here, which reaches
-                // past the frame; MINI_SCENE_ZOOM ends at the frame edge. Both
-                // are beyond the edge fade, so the visible ray is the same.
-                perspective_ray_endpoint(centre, width, height, MINI_SCENE_ZOOM, phase, ray),
+                perspective_ray_endpoint(centre, width, height, zoom, phase, ray),
             )
         })
         .collect();
     // FOREGROUND_INCLINED_RAY_BATCH_SIZE (128) exceeds the 48 rays: one batch.
     draw_glow_segments(
         builder,
+        style,
         &lines,
         CENTRAL_RAY_LINE_WIDTH,
         CENTRAL_RAY_OPACITY,
@@ -152,8 +164,9 @@ pub fn draw_perspective_rays(builder: &mut FrameBuilder, rays: &[InclinedRay], p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenes::raphael::central_core::CENTRAL_RAY_STROKE_COLOR;
-    use crate::scenes::raphael::frame::Op;
+    use crate::scenes::raphael::MINI_SCENE_ZOOM;
+    use crate::scenes::raphael::central_core::{CENTRAL_RAY_STROKE_COLOR, RAPHAEL_GLOW};
+    use crate::scenes::raphael::frame::{FrameBuilder, Op};
 
     const PHASE: f64 = 2.5856727538923416;
 
@@ -242,7 +255,15 @@ mod tests {
     fn rays_draw_as_one_glowing_batch() {
         let rays = create_foreground_inclined_rays(48);
         let mut builder = FrameBuilder::new(240.0, 240.0, crate::scenes::raphael::MINI_SCENE_ZOOM);
-        draw_perspective_rays(&mut builder, &rays, PHASE);
+        let centre = builder.centre();
+        draw_perspective_rays(
+            &mut builder,
+            &rays,
+            PHASE,
+            centre,
+            MINI_SCENE_ZOOM,
+            &RAPHAEL_GLOW,
+        );
         let ops = builder.finish().ops;
         let Some(Op::Segments {
             color,
