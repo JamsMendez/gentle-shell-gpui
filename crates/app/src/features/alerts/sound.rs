@@ -36,6 +36,65 @@ pub(super) fn test(sound: String) -> Result<(), PlaybackError> {
     play_reserved(&sound, true)
 }
 
+/// How many sounds may wait for the player at once; one more is dropped.
+const QUEUE_LIMIT: usize = 16;
+
+/// How long a queued sound waits for the player before it is dropped: a
+/// sound playing now always ends within its deadline.
+const QUEUE_WAIT: Duration = Duration::from_millis(PLAYBACK_TIMEOUT.as_millis() as u64 + 1_000);
+
+/// How often a queued sound asks whether the player is free.
+const QUEUE_POLL: Duration = Duration::from_millis(50);
+
+/// Play `sound` after the sounds queued before it, waiting for the player
+/// instead of skipping while it is busy (the Companion's alerts: one per
+/// agent tab, and after a notification's sound for the same moment). A
+/// full queue drops it.
+pub(super) fn queue(sound: String) {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<String>>> =
+        std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        spawn_queue(|sound| {
+            let _ = play_reserved(sound, false);
+        })
+    });
+    if let Some(queue) = queue {
+        let _ = queue.try_send(sound);
+    }
+}
+
+/// The thread that plays queued sounds in order with `play`, each once the
+/// player is free (bounded by [`QUEUE_WAIT`]); `None` when it can't start.
+fn spawn_queue(
+    play: impl Fn(&str) + Send + 'static,
+) -> Option<std::sync::mpsc::SyncSender<String>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(QUEUE_LIMIT);
+    std::thread::Builder::new()
+        .name("alert-sound-queue".into())
+        .spawn(move || {
+            for sound in rx {
+                // A sound that never gets the player within its wait is
+                // dropped (the next one waits afresh).
+                let deadline = Instant::now() + QUEUE_WAIT;
+                let reservation = loop {
+                    if let Some(reservation) = reserve() {
+                        break Some(reservation);
+                    }
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(QUEUE_POLL);
+                };
+                if let Some(reservation) = reservation {
+                    play(&sound);
+                    drop(reservation);
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
 struct Reservation;
 
 fn reserve() -> Option<Reservation> {
@@ -336,9 +395,11 @@ fn decode_player_output(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::bounded_stderr;
     use super::{WINDOWS_MEDIA_SCRIPT, WINDOWS_WAV_SCRIPT, windows_player_script};
+    use super::{bounded_stderr, reserve, spawn_queue};
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn windows_plays_wav_with_sound_player_and_the_rest_with_media_player() {
@@ -354,6 +415,29 @@ mod tests {
         // The path only ever travels in the environment, never in the script.
         assert!(WINDOWS_MEDIA_SCRIPT.contains("$env:GENTLE_ALERT_SOUND"));
         assert!(WINDOWS_MEDIA_SCRIPT.contains("[Math]::Min(10000"));
+    }
+
+    #[test]
+    fn queued_sounds_wait_for_the_player_and_play_in_order() {
+        let played = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = played.clone();
+        let busy = reserve().expect("the player is free");
+        let queue = spawn_queue(move |sound| log.lock().unwrap().push(sound.to_string()))
+            .expect("the queue starts");
+        queue.try_send("failed.wav".into()).unwrap();
+        queue.try_send("warning.mp3".into()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            played.lock().unwrap().is_empty(),
+            "nothing plays while another sound holds the player"
+        );
+        drop(busy);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while played.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*played.lock().unwrap(), ["failed.wav", "warning.mp3"]);
+        assert!(reserve().is_some(), "each queued sound frees the player");
     }
 
     #[test]

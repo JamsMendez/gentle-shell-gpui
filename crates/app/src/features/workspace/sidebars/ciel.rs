@@ -147,8 +147,12 @@ fn fit(
 }
 
 /// The sound `change` plays: a shown alert's, when one was imported for
-/// its kind.
+/// its kind. None in the task panel: each pane queues its own there
+/// (`Pane::follow_alerts`).
 fn ciel_sound(change: Option<AlertChange>, cx: &App) -> Option<Alert> {
+    if crate::features::ciel::placement(cx) == Placement::Panel {
+        return None;
+    }
     match change {
         Some(AlertChange::Show(alert)) => crate::features::ciel::sound(alert, cx).map(|_| alert),
         _ => None,
@@ -806,6 +810,76 @@ mod tests {
             );
             ws.panes.get_mut(&first).unwrap().needs_you = false;
             assert_eq!(ws.follow_ciel_alert(up), Some(AlertChange::Hide));
+        });
+    }
+
+    #[gpui::test]
+    fn in_the_task_panel_every_tabs_alerts_sound_seen_or_not(cx: &mut TestAppContext) {
+        use super::super::super::Pane;
+        use crate::features::ciel::{
+            set_for_test, set_sound_for_test, take_sounds_queued_for_test,
+        };
+        use gentle_core::ciel::{Alert, AlertSignals};
+        use std::time::{Duration, Instant};
+        fn signals(pane: &Pane) -> AlertSignals {
+            AlertSignals {
+                failures: pane.failures,
+                waiting: pane.needs_you,
+            }
+        }
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            set_sound_for_test(Alert::Failed, Some("failed.wav"), cx);
+            set_sound_for_test(Alert::Warning, Some("warning.ogg"), cx);
+            set_for_test(Placement::Panel, cx);
+            let hidden = file_tab(ws, "a.txt", window, cx);
+            let shown = file_tab(ws, "b.txt", window, cx);
+            assert_eq!(ws.focused_pane(), Some(shown));
+            take_sounds_queued_for_test();
+            let t0 = Instant::now();
+
+            // A tab nobody looks at fails; the shown one asks.
+            let pane = ws.panes.get_mut(&hidden).unwrap();
+            let was = signals(pane);
+            pane.failures = 1;
+            pane.follow_alerts(was, t0, cx);
+            let pane = ws.panes.get_mut(&shown).unwrap();
+            let was = signals(pane);
+            pane.needs_you = true;
+            pane.follow_alerts(was, t0, cx);
+            assert_eq!(take_sounds_queued_for_test(), ["failed.wav", "warning.ogg"]);
+
+            // Still waiting: it sounded once.
+            let pane = ws.panes.get_mut(&shown).unwrap();
+            pane.follow_alerts(signals(pane), t0, cx);
+            assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
+
+            // Each pane shows its own agent's current state.
+            assert_eq!(ws.panes[&hidden].ciel_alert(t0), Some((Alert::Failed, t0)));
+            assert_eq!(ws.panes[&shown].ciel_alert(t0), Some((Alert::Warning, t0)));
+            let later = t0 + Duration::from_secs(6);
+            assert_eq!(ws.panes[&hidden].ciel_alert(later), None, "played out");
+            assert_eq!(
+                ws.panes[&shown].ciel_alert(later),
+                Some((Alert::Warning, t0))
+            );
+
+            // The block doesn't play it again.
+            let shows = Some(gentle_core::ciel::AlertChange::Show(Alert::Failed));
+            assert_eq!(super::ciel_sound(shows, cx), None);
+
+            // In a sidebar the block plays the active tab's alone.
+            set_for_test(Placement::Left, cx);
+            assert_eq!(super::ciel_sound(shows, cx), Some(Alert::Failed));
+            let pane = ws.panes.get_mut(&hidden).unwrap();
+            let was = signals(pane);
+            pane.failures = 2;
+            pane.follow_alerts(was, later, cx);
+            assert_eq!(take_sounds_queued_for_test(), Vec::<String>::new());
+            assert_eq!(
+                ws.panes[&hidden].ciel_alert(later),
+                Some((Alert::Failed, later))
+            );
         });
     }
 

@@ -85,6 +85,14 @@ pub(crate) fn play_file(path: &std::path::Path) {
     sound::play(format!("file:{}", path.to_string_lossy()));
 }
 
+/// Play the audio file at `path` once, after every sound queued before it,
+/// waiting for the player instead of skipping while it is busy: the
+/// Companion's alerts from every agent tab ([`sound::queue`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn queue_file(path: &std::path::Path) {
+    sound::queue(format!("file:{}", path.to_string_lossy()));
+}
+
 /// Context-usage threshold (percent). Gentle Shell fixes it in
 /// `lib/context-threshold.ts`; notifications.json has no key for it.
 pub fn context_threshold(_cx: &gpui_kit::App) -> f64 {

@@ -502,6 +502,36 @@ pub fn play_sound(alert: ciel::Alert, cx: &mut App) {
     }
 }
 
+/// Queue `alert`'s imported sound (nothing when none is imported): it
+/// plays after the sounds queued or playing before it, never skipped while
+/// the player is busy. Each agent tab's alerts sound this way in the task
+/// panel placement, seen or not. A test records the file asked for
+/// instead ([`take_sounds_queued_for_test`]).
+pub fn queue_sound(alert: ciel::Alert, cx: &App) {
+    let Some(name) = sound(alert, cx) else {
+        return;
+    };
+    #[cfg(test)]
+    SOUNDS_QUEUED_FOR_TEST.with(|queued| queued.borrow_mut().push(name));
+    #[cfg(not(test))]
+    if let Some(settings) = themes::store_path() {
+        crate::features::alerts::queue_file(&sounds_dir(&settings).join(name));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOUNDS_QUEUED_FOR_TEST: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The sound files [`queue_sound`] was asked for on this thread since the
+/// last call.
+#[cfg(test)]
+pub fn take_sounds_queued_for_test() -> Vec<String> {
+    SOUNDS_QUEUED_FOR_TEST.with(|queued| std::mem::take(&mut *queued.borrow_mut()))
+}
+
 /// The sounds a test asked [`play_sound`] for.
 #[cfg(test)]
 #[derive(Default)]
