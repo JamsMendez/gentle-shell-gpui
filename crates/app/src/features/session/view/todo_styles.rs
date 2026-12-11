@@ -1060,6 +1060,13 @@ impl SessionView {
         self.ciel_slot.is_some()
     }
 
+    /// What the lent place shows: the scene's entity, once it has a side.
+    #[cfg(test)]
+    pub(crate) fn ciel_shown(&self) -> Option<gpui_kit::EntityId> {
+        let (_, page) = self.ciel_slot.as_ref()?.shown.as_ref()?;
+        Some(page.entity_id())
+    }
+
     /// "Show 3 more" / "Show less" under a panel section.
     pub(super) fn panel_more(
         &self,

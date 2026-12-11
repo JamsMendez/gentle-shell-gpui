@@ -229,6 +229,11 @@ struct Pane {
     failures: u64,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
+    /// When its agent's last tool failure came in, for its own scene's
+    /// alert ([`Pane::ciel_alert`]).
+    failed_at: Option<std::time::Instant>,
+    /// Since when its agent waits on a decision.
+    waiting_since: Option<std::time::Instant>,
     /// Its agent's task list, for the ring on its tab.
     todo: Option<crate::features::session::TodoBrief>,
     _subscriptions: Vec<Subscription>,
@@ -265,6 +270,72 @@ impl Pane {
 
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
+        let before = gentle_core::ciel::AlertSignals {
+            failures: self.failures,
+            waiting: self.needs_you,
+        };
+        let changed = self.read_chrome(cx);
+        self.follow_alerts(before, std::time::Instant::now(), cx);
+        changed
+    }
+
+    /// Follow its agent's alerts from `before` (its last signals) to the
+    /// current ones, at `now`: keep when it failed and since when it waits,
+    /// and, with the Companion in the task panel, queue the sound of each
+    /// new one, whether this pane shows or not (every tab of every
+    /// workspace). Elsewhere the Companion's block plays the active tab's.
+    fn follow_alerts(
+        &mut self,
+        before: gentle_core::ciel::AlertSignals,
+        now: std::time::Instant,
+        cx: &App,
+    ) {
+        use gentle_core::ciel::{Alert, AlertSignals, Placement};
+        let signals = AlertSignals {
+            failures: self.failures,
+            waiting: self.needs_you,
+        };
+        let mut sounds = gentle_core::ciel::alert_sounds(before, signals);
+        if self
+            .ciel_alert(now)
+            .is_some_and(|(alert, _)| alert == Alert::Failed)
+        {
+            // Failing again while its failure shows (a retry loop): one
+            // sound per tab, not one per failure.
+            sounds.retain(|alert| *alert != Alert::Failed);
+        }
+        if signals.failures > before.failures {
+            self.failed_at = Some(now);
+        } else if signals.failures < before.failures {
+            // A new conversation: the last one's failure is gone.
+            self.failed_at = None;
+        }
+        self.waiting_since = signals.waiting.then(|| self.waiting_since.unwrap_or(now));
+        if crate::features::ciel::placement(cx) == Placement::Panel {
+            for alert in sounds {
+                crate::features::ciel::queue_sound(alert, cx);
+            }
+        }
+    }
+
+    /// The alert its own scene shows at `now`, with when it started: its
+    /// agent's current state ([`gentle_core::ciel::pane_alert`]).
+    fn ciel_alert(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<(gentle_core::ciel::Alert, std::time::Instant)> {
+        use gentle_core::ciel::Alert;
+        let ago = self.failed_at.map(|at| {
+            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
+        });
+        match gentle_core::ciel::pane_alert(ago, self.needs_you)? {
+            Alert::Failed => self.failed_at.map(|at| (Alert::Failed, at)),
+            Alert::Warning => Some((Alert::Warning, self.waiting_since.unwrap_or(now))),
+        }
+    }
+
+    /// Re-read the title and activity; whether any changed.
+    fn read_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
         let (running, scene, failures, needs_you, todo) = self.session.as_ref().map_or(
             (false, gentle_core::ciel::Scene::Idle, 0, false, None),

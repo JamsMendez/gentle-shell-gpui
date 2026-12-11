@@ -207,6 +207,8 @@ impl Workspace {
             scene: gentle_core::ciel::Scene::Idle,
             failures: 0,
             needs_you: false,
+            failed_at: None,
+            waiting_since: None,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -509,6 +511,8 @@ impl Workspace {
             scene: gentle_core::ciel::Scene::Idle,
             failures: 0,
             needs_you: false,
+            failed_at: None,
+            waiting_since: None,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -595,6 +599,8 @@ impl Workspace {
             scene: gentle_core::ciel::Scene::Idle,
             failures: 0,
             needs_you: false,
+            failed_at: None,
+            waiting_since: None,
             todo: None,
             _subscriptions: Vec::new(),
         };

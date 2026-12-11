@@ -82,7 +82,15 @@ pub fn test(alert: Alert) -> TestOutcome {
 /// through it.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn play_file(path: &std::path::Path) {
-    sound::play(format!("file:{}", path.to_string_lossy()));
+    sound::play_now(format!("file:{}", path.to_string_lossy()));
+}
+
+/// Play the audio file at `path` once, after every sound queued before it,
+/// waiting for the player instead of skipping while it is busy: the
+/// Companion's alerts from every agent tab ([`sound::queue`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn queue_file(path: &std::path::Path) {
+    sound::queue(format!("file:{}", path.to_string_lossy()));
 }
 
 /// Context-usage threshold (percent). Gentle Shell fixes it in
@@ -109,7 +117,14 @@ pub fn fire(alert: Alert, window_active: bool, cx: &mut gpui_kit::App) {
         return;
     }
     if let Some(sound) = policy.sound(alert) {
-        sound::play(sound.to_string());
+        // With the Companion in the task panel its alerts queue, and a
+        // notification's sound waits its turn behind them; elsewhere it is
+        // skipped while another sound plays, as before.
+        if crate::features::ciel::placement(cx) == gentle_core::ciel::Placement::Panel {
+            sound::play(sound.to_string());
+        } else {
+            sound::play_now(sound.to_string());
+        }
     }
     if !window_active {
         // Deferred: `fire` may run inside a window update. Each platform

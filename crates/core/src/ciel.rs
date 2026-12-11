@@ -433,6 +433,30 @@ pub fn alert_change(
     }
 }
 
+/// The alerts whose sound a pane's agent plays going from `before` to
+/// `now`, failed first: a new tool failure, a decision that starts
+/// waiting. Every pane plays its own, seen or not ([`Placement::Panel`]).
+pub fn alert_sounds(before: AlertSignals, now: AlertSignals) -> Vec<Alert> {
+    let failed = now.failures > before.failures;
+    let waits = now.waiting && !before.waiting;
+    [(failed, Alert::Failed), (waits, Alert::Warning)]
+        .into_iter()
+        .filter_map(|(sounds, alert)| sounds.then_some(alert))
+        .collect()
+}
+
+/// The alert a pane's own scene shows now: its agent's current state. A
+/// failure (`failed_ms_ago`: milliseconds since its last one) while its
+/// alert lasts, else a decision that waits; a failure that already played
+/// out shows nothing again.
+pub fn pane_alert(failed_ms_ago: Option<u64>, waiting: bool) -> Option<Alert> {
+    if failed_ms_ago.is_some_and(|ago| ago < alert_ms(Alert::Failed)) {
+        Some(Alert::Failed)
+    } else {
+        waiting.then_some(Alert::Warning)
+    }
+}
+
 /// The script that applies `change` to a loaded scene page (through the
 /// overlay's `cielinuxAlertCommand`; nothing when the page has none).
 pub fn alert_script(change: AlertChange) -> String {
@@ -1031,6 +1055,53 @@ mod tests {
     use super::*;
     use crate::transcript::Transcript;
     use serde_json::json;
+
+    #[test]
+    fn a_pane_sounds_each_new_failure_and_each_decision_that_starts_waiting() {
+        assert_eq!(alert_sounds(signals(0, false), signals(0, false)), []);
+        assert_eq!(
+            alert_sounds(signals(2, false), signals(3, false)),
+            [Alert::Failed]
+        );
+        assert_eq!(
+            alert_sounds(signals(3, false), signals(3, true)),
+            [Alert::Warning]
+        );
+        assert_eq!(
+            alert_sounds(signals(3, false), signals(4, true)),
+            [Alert::Failed, Alert::Warning],
+            "both, failed first"
+        );
+        assert_eq!(
+            alert_sounds(signals(3, true), signals(3, true)),
+            [],
+            "a decision still waiting sounds once"
+        );
+        assert_eq!(
+            alert_sounds(signals(3, true), signals(3, false)),
+            [],
+            "answered"
+        );
+        assert_eq!(
+            alert_sounds(signals(5, false), signals(0, false)),
+            [],
+            "a new conversation starts over"
+        );
+    }
+
+    #[test]
+    fn a_pane_shows_its_agents_current_state() {
+        assert_eq!(pane_alert(None, false), None);
+        assert_eq!(pane_alert(Some(0), false), Some(Alert::Failed));
+        assert_eq!(pane_alert(Some(4_999), true), Some(Alert::Failed));
+        assert_eq!(
+            pane_alert(Some(5_000), false),
+            None,
+            "a failure that played out shows nothing again"
+        );
+        assert_eq!(pane_alert(Some(5_000), true), Some(Alert::Warning));
+        assert_eq!(pane_alert(None, true), Some(Alert::Warning));
+    }
 
     fn start(id: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
         json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": args})
