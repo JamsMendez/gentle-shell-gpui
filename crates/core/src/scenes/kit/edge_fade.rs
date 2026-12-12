@@ -80,9 +80,22 @@ pub(crate) struct FadedPiece {
     pub fade: f64,
 }
 
-/// The most pieces [`fade_line`] cuts a line into: a stretch inside the
-/// inner radius between two stretches through the fade ring.
-const MAX_FADED_PIECES: usize = 2 * EDGE_FADE_PIECES + 1;
+/// The most cuts [`fade_line`] makes along a line: the two ends of its
+/// stretch inside the outer radius, plus at most the two points where it
+/// crosses the inner radius (each kept only strictly between those ends).
+const MAX_CUTS: usize = 4;
+
+/// The most pieces [`fade_line`] cuts a line into. Its [`MAX_CUTS`] cuts
+/// bound the stretches between them to `MAX_CUTS - 1`; a stretch yields
+/// one piece (inside the inner radius) or at most [`EDGE_FADE_PIECES`]
+/// (through the ring, the hidden ones dropped), whatever its length or
+/// the line's ends: a zero-length or non-finite line, one wholly inside
+/// or outside, or `min_d` 0 makes fewer. Geometrically the middle stretch
+/// lies inside the inner radius, so a line makes at most `2 *
+/// EDGE_FADE_PIECES + 1`; but a line all but tangent to the inner radius
+/// can see its middle stretch's midpoint rounded just outside it, so the
+/// capacity takes the count that holds for any classification.
+const MAX_FADED_PIECES: usize = (MAX_CUTS - 1) * EDGE_FADE_PIECES;
 
 /// The pieces of one [`fade_line`], in order along the line, without an
 /// allocation (it runs for every line of every frame); a slice of
@@ -95,8 +108,13 @@ pub(crate) struct FadedPieces {
 
 impl FadedPieces {
     fn push(&mut self, piece: FadedPiece) {
-        self.pieces[self.len] = piece;
-        self.len += 1;
+        // Never full ([`MAX_FADED_PIECES`]); were it, the release build
+        // drops the piece rather than panic while a frame is built.
+        debug_assert!(self.len < MAX_FADED_PIECES, "fade_line overflow");
+        if let Some(slot) = self.pieces.get_mut(self.len) {
+            *slot = piece;
+            self.len += 1;
+        }
     }
 }
 
@@ -128,7 +146,7 @@ pub(crate) fn fade_line(a: (f64, f64), b: (f64, f64), min_d: f64) -> FadedPieces
         return pieces;
     };
     // `start`, the inner radius's cuts strictly between, `end`.
-    let mut cuts = [start; 4];
+    let mut cuts = [start; MAX_CUTS];
     let mut cut_count = 1;
     if let Some((t0, t1)) = inside_circle(a, d, inner) {
         for t in [t0, t1] {
@@ -239,6 +257,79 @@ mod tests {
             assert!(pair[1].fade < pair[0].fade);
         }
         assert!(fade_line((120.0, 0.0), (200.0, 50.0), 240.0).is_empty());
+    }
+
+    #[test]
+    fn no_line_makes_more_pieces_than_the_bound_and_they_run_in_order() {
+        let min_d = 240.0;
+        let inner = min_d * MINI_EDGE_FADE_INNER;
+        let outer = min_d * MINI_EDGE_FADE_OUTER;
+        // `(a, b, min_d)`.
+        type Line = ((f64, f64), (f64, f64), f64);
+        let mut lines: Vec<Line> = Vec::new();
+        // Tangent to each radius and grazing it from either side, across
+        // and along the line.
+        for radius in [inner, outer] {
+            for margin in [0.0, 1e-12, -1e-12, 1e-9, -1e-9, 1e-6, -1e-6] {
+                let y = radius + margin;
+                lines.push(((-200.0, y), (200.0, y), min_d));
+                lines.push(((-200.0, y), (0.0, y), min_d));
+                lines.push(((0.0, y), (200.0, y), min_d));
+                lines.push(((y, -200.0), (y, 200.0), min_d));
+                lines.push(((-1e6, y), (1e6, y), min_d));
+            }
+        }
+        // Through the centre, zero length, wholly inside or outside,
+        // huge, non-finite, and an empty frame.
+        lines.extend([
+            ((-200.0, 0.0), (200.0, 0.0), min_d),
+            ((-200.0, -200.0), (200.0, 200.0), min_d),
+            ((0.0, 0.0), (0.0, 0.0), min_d),
+            ((105.0, 0.0), (105.0, 0.0), min_d),
+            ((10.0, 10.0), (-20.0, 30.0), min_d),
+            ((300.0, 0.0), (0.0, 300.0), min_d),
+            ((-1e300, 1.0), (1e300, 1.0), min_d),
+            ((f64::NAN, 0.0), (10.0, 0.0), min_d),
+            ((f64::INFINITY, 0.0), (0.0, 0.0), min_d),
+            ((f64::NEG_INFINITY, 5.0), (f64::INFINITY, 5.0), min_d),
+            ((-200.0, 0.0), (200.0, 0.0), 0.0),
+            ((-200.0, 0.0), (200.0, 0.0), f64::NAN),
+        ]);
+        // A fixed-seed sweep over and round the fade ring.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 * 400.0 - 200.0
+        };
+        for _ in 0..20_000 {
+            lines.push(((next(), next()), (next(), next()), min_d));
+        }
+        let mut seen_most = 0;
+        for (a, b, min_d) in lines {
+            let pieces = fade_line(a, b, min_d);
+            assert!(pieces.len() <= MAX_FADED_PIECES, "{a:?} {b:?}");
+            seen_most = seen_most.max(pieces.len());
+            for piece in pieces.iter() {
+                assert!(
+                    0.0 <= piece.t0 && piece.t0 < piece.t1 && piece.t1 <= 1.0,
+                    "{a:?} {b:?} {piece:?}"
+                );
+                assert!(piece.fade > 0.0 && piece.fade <= 1.0, "{a:?} {b:?}");
+            }
+            for pair in pieces.windows(2) {
+                // Where the previous ended, or past a hidden gap. A ring
+                // piece ends at `t0 + step` and the next starts at `s +
+                // step * (i + 1)`: the two roundings may differ by an ulp
+                // (a `t` is at most 1).
+                assert!(
+                    pair[1].t0 >= pair[0].t1 - 2.0 * f64::EPSILON,
+                    "{a:?} {b:?} {pair:?}"
+                );
+            }
+        }
+        assert_eq!(seen_most, 2 * EDGE_FADE_PIECES + 1);
     }
 
     #[test]

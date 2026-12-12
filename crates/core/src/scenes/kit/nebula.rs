@@ -8,14 +8,14 @@
 //!
 //! Math is `f32` like GLSL `highp`; transcendental functions are
 //! evaluated in `f64` and rounded, so every platform gets the same bits.
+//! The shader normalizes by the short side, so a scene rasterizes the
+//! centred square of side `min(W, H)` ([`frag_coord`] for a square buffer).
 //!
 //! Native only, for speed, with the same bits: [`noise`] reads the
 //! [`hash`] of the whole cells round the origin from a table built once,
 //! and [`Flow::sample`] splits into what depends on the pixel only
 //! ([`Flow::place`], which a scene may keep per bitmap side) and what
 //! depends on the clock ([`Flow::sampler`], [`Sampler::sample`]).
-//! The shader normalizes by the short side, so a scene rasterizes the
-//! centred square of side `min(W, H)` ([`frag_coord`] for a square buffer).
 //!
 //! Also the native refresh: the app needs a new nebula frame every
 //! [`MINI_NEBULA_REFRESH_MS`] ([`refresh_step`], [`step_ms`]), at the JS
@@ -248,6 +248,11 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    /// The flow's `intensity` (`u_intensity`).
+    pub fn intensity(&self) -> f32 {
+        self.flow.intensity
+    }
+
     /// [`Flow::sample`] at a [`Place`] of the same flow's `scale`.
     pub fn sample(&self, place: &Place) -> Sample {
         let flow = &self.flow;

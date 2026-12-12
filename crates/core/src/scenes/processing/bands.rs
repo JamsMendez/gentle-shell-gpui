@@ -355,7 +355,17 @@ pub(super) fn draw_front_of(builder: &mut FrameBuilder, layout: &Layout, bands: 
 }
 
 /// The fill batches of one band: one slot per rounded fade step, `0..=`
-/// [`BAND_FILL_FADE_STEPS`] (a fade is in `0..=1`).
+/// [`BAND_FILL_FADE_STEPS`].
+///
+/// A quad's fade never leaves `0..=1`, so its step never leaves the slots:
+/// it is the `f64::min` of `1.0` and [`edge_fade`] at each vertex, which
+/// ignores a NaN and is at most 1. [`edge_fade`] is 0 for an empty or
+/// NaN frame (`outer <= 0`, or `u` NaN) and for a NaN, infinite or far
+/// distance (`u` NaN or `>= 1`), 1 inside the inner stop, and otherwise
+/// `alpha_a + (alpha_b - alpha_a) * (u - a) / (b - a)` with `a < u <= b`
+/// and falling stops: `(u - a) / (b - a)` rounds to at most 1, so the sum
+/// stays at most `alpha_a <= 1` (a rounding below 0 rounds to step 0).
+/// `fade * 32` is exact, so the step is at most 32 at any frame size.
 const FILL_BATCHES: usize = BAND_FILL_FADE_STEPS as usize + 1;
 
 /// The fill, edge strokes and glowing outline of the `segments` of one
@@ -399,7 +409,10 @@ fn draw_band(
         if step == 0 {
             continue;
         }
-        let batch = &mut batches[step as usize];
+        debug_assert!((step as usize) < FILL_BATCHES, "fade {fade}");
+        // Total even past the bound above, so a frame never panics: a
+        // step past the last (none can be) would share the last slot.
+        let batch = &mut batches[(step as usize).min(FILL_BATCHES - 1)];
         batch.0 = batch.0.min(fade);
         batch.1.push(quad);
     }

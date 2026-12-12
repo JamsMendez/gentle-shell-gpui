@@ -98,13 +98,13 @@ impl Pixel {
 
     /// Straight `green` and `alpha`, both in `0..=1`, of the flow
     /// `sampler` was made from.
-    fn shade(&self, flow: &Flow, sampler: &Sampler) -> ([f32; 3], f32) {
+    fn shade(&self, sampler: &Sampler) -> ([f32; 3], f32) {
         if self.fade <= 0.0 {
             // Past the fade nothing else matters; skip the noise.
             return (self.green, 0.0);
         }
         let sample = sampler.sample(&self.place);
-        let alpha = (sample.density * flow.intensity * self.fade).clamp(0.0, 1.0);
+        let alpha = (sample.density * sampler.intensity() * self.fade).clamp(0.0, 1.0);
         (self.green, alpha)
     }
 }
@@ -114,7 +114,7 @@ impl Pixel {
 /// `resolution` pixels wide.
 #[cfg(test)]
 fn shade(flow: &Flow, frag_x: f32, frag_y: f32, resolution: f32) -> ([f32; 3], f32) {
-    Pixel::at(flow, frag_x, frag_y, resolution).shade(flow, &flow.sampler())
+    Pixel::at(flow, frag_x, frag_y, resolution).shade(&flow.sampler())
 }
 
 /// The [`Pixel`]s of a bitmap side, row by row from the top.
@@ -186,7 +186,7 @@ pub fn bake(step: u16, side_px: u16) -> Bitmap {
     let pixels = side_pixels(side, &flow);
     let mut rgba = Vec::with_capacity(4 * side as usize * side as usize);
     for pixel in pixels.pixels.iter() {
-        let (green, alpha) = pixel.shade(&flow, &sampler);
+        let (green, alpha) = pixel.shade(&sampler);
         // Transparent pixels keep their green, so filtering never
         // darkens the soft edge.
         rgba.extend_from_slice(&[byte(green[0]), byte(green[1]), byte(green[2]), byte(alpha)]);
@@ -226,6 +226,57 @@ mod tests {
     fn pixel(step: u16, side: u32, x: u32, y: u32) -> ([f32; 3], f32) {
         let (frag_x, frag_y) = frag_coord(side, x, y);
         shade(&Flow::at(step_ms(step)), frag_x, frag_y, side as f32)
+    }
+
+    /// The bitmap [`bake`] makes, pixel by pixel as before the side cache:
+    /// [`Flow::sample`] per pixel, no [`Pixel`] and no cache.
+    fn bake_directly(step: u16, side: u32) -> Vec<u8> {
+        let flow = Flow::at(step_ms(step));
+        let resolution = side as f32;
+        let mut rgba = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                let (frag_x, frag_y) = frag_coord(side, x, y);
+                let fade = 1.0
+                    - smoothstep(
+                        MINI_NEBULA_FADE_START,
+                        MINI_NEBULA_FADE_END,
+                        square_radius(frag_x, frag_y, resolution),
+                    );
+                let sample = flow.sample(frag_x, frag_y, resolution);
+                let t = smoothstep(
+                    MINI_NEBULA_GREEN_START,
+                    MINI_NEBULA_GREEN_END,
+                    sample.screen_radius,
+                );
+                let green = [0, 1, 2].map(|i| mix(NEBULA_LIME_EMERALD[i], NEBULA_EMERALD[i], t));
+                let alpha = if fade <= 0.0 {
+                    0.0
+                } else {
+                    (sample.density * flow.intensity * fade).clamp(0.0, 1.0)
+                };
+                rgba.extend([byte(green[0]), byte(green[1]), byte(green[2]), byte(alpha)]);
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn the_kept_sides_bake_what_each_pixel_computes() {
+        // More sides than the cache keeps, so it evicts, then hits again.
+        let sides = [9u16, 12, 17, 20, 23, 12, 26, 9, 17, 9, 31, 20];
+        let distinct: std::collections::BTreeSet<u16> = sides.into_iter().collect();
+        assert!(distinct.len() > SIDE_CACHE);
+        for (k, side) in sides.into_iter().enumerate() {
+            for step in [0u16, 1, 123, 2999 + k as u16] {
+                let bitmap = bake(step, side);
+                assert_eq!(
+                    bitmap.rgba,
+                    bake_directly(step, u32::from(side)),
+                    "{step} {side}"
+                );
+            }
+        }
     }
 
     #[test]
