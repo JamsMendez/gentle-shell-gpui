@@ -23,10 +23,16 @@
 //! the centred `min(W, H)` square: the bitmap covers that square only and
 //! depends on time and its side, never on the frame size.
 //!
+//! Native only, for speed, with the same bits: what a pixel needs that
+//! does not depend on the clock (its fade, its green and its
+//! [`Flow::place`]) is computed once per bitmap side and kept for the last
+//! [`SIDE_CACHE`] sides, and a pixel past the fade never reads the noise.
+//!
 //! Public API (T20 calls exactly these): [`bake`] and [`draw`].
 //!
 //! [`Flow::at`]: crate::scenes::kit::nebula::Flow::at
 //! [`Flow::sample`]: crate::scenes::kit::nebula::Flow::sample
+//! [`Flow::place`]: crate::scenes::kit::nebula::Flow::place
 //! [`square_radius`]: crate::scenes::kit::nebula::square_radius
 //! [`frag_coord`]: crate::scenes::kit::nebula::frag_coord
 //! [`refresh_step`]: crate::scenes::kit::nebula::refresh_step
@@ -34,9 +40,12 @@
 //! [`mini_nebula_side_px`]: crate::scenes::kit::nebula::mini_nebula_side_px
 //! [`NEBULA_DPR_CAP`]: crate::scenes::kit::nebula::NEBULA_DPR_CAP
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use super::{FrameBuilder, ImageId};
 use crate::scenes::kit::nebula::{
-    Flow, frag_coord, mini_nebula_side_px, mix, refresh_step, smoothstep, square_radius, step_ms,
+    Flow, Place, Sampler, frag_coord, mini_nebula_side_px, mix, refresh_step, smoothstep,
+    square_radius, step_ms,
 };
 use crate::scenes::kit::raster::Bitmap;
 
@@ -54,29 +63,110 @@ pub const MINI_NEBULA_GREEN_END: f32 = 0.65;
 pub const MINI_NEBULA_FADE_START: f32 = 0.5;
 pub const MINI_NEBULA_FADE_END: f32 = 0.9;
 
+/// The bitmap sides whose [`Pixel`]s are kept: the block's size changes
+/// the side, and two scenes may bake at once.
+const SIDE_CACHE: usize = 4;
+
+/// What one pixel of the mini branch needs that does not depend on the
+/// clock: its fade, its straight green and its [`Place`].
+#[derive(Clone, Copy, Debug)]
+struct Pixel {
+    fade: f32,
+    green: [f32; 3],
+    place: Place,
+}
+
+impl Pixel {
+    /// The pixel at `gl_FragCoord` `(frag_x, frag_y)` of a square buffer
+    /// `resolution` pixels wide, in `flow`'s scale.
+    fn at(flow: &Flow, frag_x: f32, frag_y: f32, resolution: f32) -> Self {
+        let fade = 1.0
+            - smoothstep(
+                MINI_NEBULA_FADE_START,
+                MINI_NEBULA_FADE_END,
+                square_radius(frag_x, frag_y, resolution),
+            );
+        let place = flow.place(frag_x, frag_y, resolution);
+        let t = smoothstep(
+            MINI_NEBULA_GREEN_START,
+            MINI_NEBULA_GREEN_END,
+            place.screen_radius,
+        );
+        let green = [0, 1, 2].map(|i| mix(NEBULA_LIME_EMERALD[i], NEBULA_EMERALD[i], t));
+        Self { fade, green, place }
+    }
+
+    /// Straight `green` and `alpha`, both in `0..=1`, of the flow
+    /// `sampler` was made from.
+    fn shade(&self, flow: &Flow, sampler: &Sampler) -> ([f32; 3], f32) {
+        if self.fade <= 0.0 {
+            // Past the fade nothing else matters; skip the noise.
+            return (self.green, 0.0);
+        }
+        let sample = sampler.sample(&self.place);
+        let alpha = (sample.density * flow.intensity * self.fade).clamp(0.0, 1.0);
+        (self.green, alpha)
+    }
+}
+
 /// One pixel of the mini branch: straight `green` and `alpha`, both in
 /// `0..=1`, at `gl_FragCoord` `(frag_x, frag_y)` of a square buffer
 /// `resolution` pixels wide.
+#[cfg(test)]
 fn shade(flow: &Flow, frag_x: f32, frag_y: f32, resolution: f32) -> ([f32; 3], f32) {
-    let fade = 1.0
-        - smoothstep(
-            MINI_NEBULA_FADE_START,
-            MINI_NEBULA_FADE_END,
-            square_radius(frag_x, frag_y, resolution),
-        );
-    let sample = flow.sample(frag_x, frag_y, resolution);
-    let t = smoothstep(
-        MINI_NEBULA_GREEN_START,
-        MINI_NEBULA_GREEN_END,
-        sample.screen_radius,
-    );
-    let green = [0, 1, 2].map(|i| mix(NEBULA_LIME_EMERALD[i], NEBULA_EMERALD[i], t));
-    if fade <= 0.0 {
-        // Past the fade nothing else matters; skip the noise.
-        return (green, 0.0);
+    Pixel::at(flow, frag_x, frag_y, resolution).shade(flow, &flow.sampler())
+}
+
+/// The [`Pixel`]s of a bitmap side, row by row from the top.
+#[derive(Debug)]
+struct Side {
+    side: u32,
+    /// The bits of the flow's `scale` they were computed in.
+    scale: u32,
+    pixels: Box<[Pixel]>,
+}
+
+/// The [`Pixel`]s of a `side`-pixel bitmap in `flow`'s scale: from the
+/// cache of the last [`SIDE_CACHE`] sides, or computed (without holding
+/// the lock) and kept.
+fn side_pixels(side: u32, flow: &Flow) -> Arc<Side> {
+    static SIDES: Mutex<Vec<Arc<Side>>> = Mutex::new(Vec::new());
+    let scale = flow.scale.to_bits();
+    let find = |sides: &mut Vec<Arc<Side>>| {
+        let at = sides
+            .iter()
+            .position(|kept| kept.side == side && kept.scale == scale)?;
+        // The most recent last.
+        let kept = sides.remove(at);
+        sides.push(Arc::clone(&kept));
+        Some(kept)
+    };
+    if let Some(kept) = find(&mut SIDES.lock().unwrap_or_else(PoisonError::into_inner)) {
+        return kept;
     }
-    let alpha = (sample.density * flow.intensity * fade).clamp(0.0, 1.0);
-    (green, alpha)
+    let resolution = side as f32;
+    let pixels = (0..side)
+        .flat_map(|y| (0..side).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let (frag_x, frag_y) = frag_coord(side, x, y);
+            Pixel::at(flow, frag_x, frag_y, resolution)
+        })
+        .collect();
+    let computed = Arc::new(Side {
+        side,
+        scale,
+        pixels,
+    });
+    let mut sides = SIDES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(kept) = find(&mut sides) {
+        // Another bake computed it meanwhile.
+        return kept;
+    }
+    sides.push(Arc::clone(&computed));
+    if sides.len() > SIDE_CACHE {
+        sides.remove(0);
+    }
+    computed
 }
 
 /// An 8-bit channel of a `0..=1` value.
@@ -92,16 +182,14 @@ fn byte(value: f32) -> u8 {
 pub fn bake(step: u16, side_px: u16) -> Bitmap {
     let side = u32::from(side_px);
     let flow = Flow::at(step_ms(step));
-    let resolution = side as f32;
+    let sampler = flow.sampler();
+    let pixels = side_pixels(side, &flow);
     let mut rgba = Vec::with_capacity(4 * side as usize * side as usize);
-    for y in 0..side {
-        for x in 0..side {
-            let (frag_x, frag_y) = frag_coord(side, x, y);
-            let (green, alpha) = shade(&flow, frag_x, frag_y, resolution);
-            // Transparent pixels keep their green, so filtering never
-            // darkens the soft edge.
-            rgba.extend_from_slice(&[byte(green[0]), byte(green[1]), byte(green[2]), byte(alpha)]);
-        }
+    for pixel in pixels.pixels.iter() {
+        let (green, alpha) = pixel.shade(&flow, &sampler);
+        // Transparent pixels keep their green, so filtering never
+        // darkens the soft edge.
+        rgba.extend_from_slice(&[byte(green[0]), byte(green[1]), byte(green[2]), byte(alpha)]);
     }
     Bitmap {
         width: side,

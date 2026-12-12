@@ -8,6 +8,12 @@
 //!
 //! Math is `f32` like GLSL `highp`; transcendental functions are
 //! evaluated in `f64` and rounded, so every platform gets the same bits.
+//!
+//! Native only, for speed, with the same bits: [`noise`] reads the
+//! [`hash`] of the whole cells round the origin from a table built once,
+//! and [`Flow::sample`] splits into what depends on the pixel only
+//! ([`Flow::place`], which a scene may keep per bitmap side) and what
+//! depends on the clock ([`Flow::sampler`], [`Sampler::sample`]).
 //! The shader normalizes by the short side, so a scene rasterizes the
 //! centred square of side `min(W, H)` ([`frag_coord`] for a square buffer).
 //!
@@ -16,6 +22,7 @@
 //! buffer's resolution ([`mini_nebula_side_px`]).
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 /// Whole turns of the flow per loop.
 pub const NEBULA_SPEED: f64 = 16.0;
@@ -76,16 +83,65 @@ pub fn hash(x: f32, y: f32) -> f32 {
     fract(sin(x * 41.71 + y * 289.13) * SCALE as f32)
 }
 
+/// The first whole cell, on both axes, of the [`hash`] table [`noise`]
+/// reads its corners from.
+const CELL_MIN: i32 = -64;
+/// The whole cells per axis of the table: 256 KiB. The nebula's noise
+/// reads cells from about -45 to 162 (the third octave of the furthest
+/// fields); anything outside is computed directly.
+const CELL_SPAN: i32 = 256;
+
+/// [`hash`] of every whole cell `(CELL_MIN + i, CELL_MIN + j)` at `j *
+/// CELL_SPAN + i`, built once.
+fn cell_table() -> &'static [f32] {
+    static TABLE: OnceLock<Box<[f32]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..CELL_SPAN * CELL_SPAN)
+            .map(|i| {
+                hash(
+                    (i % CELL_SPAN + CELL_MIN) as f32,
+                    (i / CELL_SPAN + CELL_MIN) as f32,
+                )
+            })
+            .collect()
+    })
+}
+
+/// The four corners [`noise`] blends for the whole cell `(cell_x,
+/// cell_y)` (a `floor`): [`hash`] at the cell, one right, one up and one
+/// up-right. From the table when both corners of each axis are in it
+/// (`-0.0` reads the `0` cell, whose hash has the same bits), directly
+/// otherwise (and for non-finite cells).
+fn cell_corners(cell_x: f32, cell_y: f32) -> [f32; 4] {
+    let inside = (CELL_MIN as f32)..((CELL_MIN + CELL_SPAN - 1) as f32);
+    if inside.contains(&cell_x) && inside.contains(&cell_y) {
+        let span = CELL_SPAN as usize;
+        let column = (cell_x as i32 - CELL_MIN) as usize;
+        let row = (cell_y as i32 - CELL_MIN) as usize;
+        let at = row * span + column;
+        let table = cell_table();
+        return [
+            table[at],
+            table[at + 1],
+            table[at + span],
+            table[at + span + 1],
+        ];
+    }
+    [
+        hash(cell_x, cell_y),
+        hash(cell_x + 1.0, cell_y),
+        hash(cell_x, cell_y + 1.0),
+        hash(cell_x + 1.0, cell_y + 1.0),
+    ]
+}
+
 /// GLSL `noise`: value noise with a smoothstep blend.
 pub fn noise(x: f32, y: f32) -> f32 {
     let (cell_x, cell_y) = (x.floor(), y.floor());
     let (local_x, local_y) = (fract(x), fract(y));
     let local_x = local_x * local_x * (3.0 - 2.0 * local_x);
     let local_y = local_y * local_y * (3.0 - 2.0 * local_y);
-    let a = hash(cell_x, cell_y);
-    let b = hash(cell_x + 1.0, cell_y);
-    let c = hash(cell_x, cell_y + 1.0);
-    let d = hash(cell_x + 1.0, cell_y + 1.0);
+    let [a, b, c, d] = cell_corners(cell_x, cell_y);
     mix(mix(a, b, local_x), mix(c, d, local_x), local_y)
 }
 
@@ -137,16 +193,73 @@ impl Flow {
     }
 
     /// `main()` up to `density`, at `gl_FragCoord` `(frag_x, frag_y)` of a
-    /// square buffer `resolution` pixels wide.
+    /// square buffer `resolution` pixels wide: [`Sampler::sample`] of
+    /// [`Flow::place`].
     pub fn sample(&self, frag_x: f32, frag_y: f32, resolution: f32) -> Sample {
+        self.sampler()
+            .sample(&self.place(frag_x, frag_y, resolution))
+    }
+
+    /// The part of [`Flow::sample`] at `gl_FragCoord` `(frag_x, frag_y)`
+    /// of a square buffer `resolution` pixels wide that does not depend
+    /// on the clock (only on the pixel and `scale`).
+    pub fn place(&self, frag_x: f32, frag_y: f32, resolution: f32) -> Place {
         let (dx, dy) = (2.0 * frag_x - resolution, 2.0 * frag_y - resolution);
         let px = dx / resolution / self.scale;
         let py = dy / resolution / self.scale;
         let radius = f64::from(px).hypot(f64::from(py)) as f32;
-        let angle = (f64::from(py).atan2(f64::from(px)) as f32) - self.rotation;
+        Place {
+            radius,
+            atan: f64::from(py).atan2(f64::from(px)) as f32,
+            radial_log: f64::from(radius + 0.12).ln() as f32,
+            screen_radius: radius * self.scale,
+        }
+    }
+
+    /// The rest of [`Flow::sample`], with what depends on the clock only
+    /// computed once.
+    pub fn sampler(&self) -> Sampler {
+        Sampler {
+            flow: *self,
+            drift: (cos(self.drift) * 3.0, sin(self.drift) * 3.0),
+        }
+    }
+}
+
+/// What [`Flow::sample`] computes from the pixel alone ([`Flow::place`]),
+/// in the flow's `scale`.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    /// `radius`: `length(p)`.
+    pub radius: f32,
+    /// `atan(p.y, p.x)`, before the rotation.
+    pub atan: f32,
+    /// `radialLog`.
+    pub radial_log: f32,
+    /// `screenRadius`.
+    pub screen_radius: f32,
+}
+
+/// A [`Flow`] with its `drift` offset computed ([`Flow::sampler`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Sampler {
+    flow: Flow,
+    drift: (f32, f32),
+}
+
+impl Sampler {
+    /// [`Flow::sample`] at a [`Place`] of the same flow's `scale`.
+    pub fn sample(&self, place: &Place) -> Sample {
+        let flow = &self.flow;
+        let Place {
+            radius,
+            atan,
+            radial_log,
+            screen_radius,
+        } = *place;
+        let angle = atan - flow.rotation;
         let circular = (cos(angle), sin(angle));
-        let radial_log = f64::from(radius + 0.12).ln() as f32;
-        let drift = (cos(self.drift) * 3.0, sin(self.drift) * 3.0);
+        let drift = self.drift;
         let at = Sample {
             density: 0.0,
             screen_radius: 0.0,
@@ -158,8 +271,8 @@ impl Flow {
 
         let warp = at.field(1.6, (1.9, 2.3), 1.0, (0.0, 0.0));
         let warp_detail = at.field(3.4, (3.7, -2.9), -1.4, (0.0, 0.0));
-        let bend = ((warp - 0.5) * 5.0 + (warp_detail - 0.5) * 2.4) * self.warp;
-        let width = self.thickness * 0.45 * (0.45 + 0.9 * warp_detail);
+        let bend = ((warp - 0.5) * 5.0 + (warp_detail - 0.5) * 2.4) * flow.warp;
+        let width = flow.thickness * 0.45 * (0.45 + 0.9 * warp_detail);
         let width_sq = width * width + 0.001;
         let primary_wave = sin(angle * 5.0 - radial_log * 8.5 + bend).abs();
         let arm_mixing = sin(angle * 3.0 - radial_log * 5.2 + bend * 0.7 + 1.7);
@@ -170,7 +283,6 @@ impl Flow {
         let breaks = smoothstep(0.30, 0.62, warp_detail * 0.75 + warp * 0.25);
         let streams = (primary_stream + secondary_stream * 0.25) * (0.3 + 0.7 * breaks);
         let haze = exp(-(primary_wave * primary_wave) / (width_sq * 6.0)) * (0.4 + 0.6 * breaks);
-        let screen_radius = radius * self.scale;
         let clear_center = smoothstep(0.15, 0.45, screen_radius);
         let edge = 1.0 - smoothstep(0.66, 0.82, radius);
         let boundary = screen_radius
@@ -264,4 +376,53 @@ pub fn mini_nebula_side_px(min_d: f64) -> u16 {
         .round()
         .max(1.0)
         .min(f64::from(u16::MAX)) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cell_table_reads_exactly_the_hash() {
+        let first = CELL_MIN as f32;
+        let last = (CELL_MIN + CELL_SPAN - 1) as f32;
+        let cells = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            37.0,
+            -45.0,
+            162.0,
+            // The table's border: the last cell inside has its right
+            // corner on the table's last column.
+            first,
+            first + 1.0,
+            last - 1.0,
+            // Outside.
+            last,
+            first - 1.0,
+            last + 1.0,
+            1.0e6,
+            -3.0e9,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for x in cells {
+            for y in cells {
+                let expected = [
+                    hash(x, y),
+                    hash(x + 1.0, y),
+                    hash(x, y + 1.0),
+                    hash(x + 1.0, y + 1.0),
+                ];
+                assert_eq!(
+                    cell_corners(x, y).map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "{x} {y}"
+                );
+            }
+        }
+    }
 }
