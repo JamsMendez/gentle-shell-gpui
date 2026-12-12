@@ -2653,7 +2653,7 @@ mod tests {
         let (left, right, top, bottom) = cx.update(|window, cx| {
             let user = gentle_core::keymap::parse(
                 r#"{"leader":"ctrl-a","bindings":[
-                    {"keys":"ctrl-a y","action":"gentle::FocusPaneUp","context":"Root > GentleWorkspace > BrowserCard"}
+                    {"keys":"ctrl-a o","action":"gentle::FocusPaneUp","context":"Root > GentleWorkspace > BrowserCard"}
                 ]}"#,
             );
             assert!(user.errors.is_empty(), "{:?}", user.errors);
@@ -2713,7 +2713,7 @@ mod tests {
         assert!(keyboard(&mut cx, &top), "k");
         chord(&mut cx, &top, "h");
         cx.update(|window, _| assert!(right.is_focused(window), "h"));
-        chord(&mut cx, &bottom, "y");
+        chord(&mut cx, &bottom, "o");
         assert!(
             keyboard(&mut cx, &top),
             "a keymap.json binding in a card context"
