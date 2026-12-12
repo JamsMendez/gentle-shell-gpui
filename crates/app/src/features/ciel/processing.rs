@@ -1,7 +1,7 @@
 //! The native Processing scene (mini variant): the frames of
 //! [`gentle_core::scenes::processing::Scene`] painted by the native scene
 //! painter ([`SceneView`]). Its green nebula changes every 100 ms (about
-//! 12 ms a bake at 288 px) and is the one stream of images, baked off the
+//! 2 ms a bake at 288 px) and is the one stream of images, baked off the
 //! UI thread while the newest ready one draws; the base disc and the core's
 //! glows hold still and are cached by id. Everything else (sphere, bands,
 //! orbit blocks, octagon, tetrahedron, rays, spokes) is paths drawn anew

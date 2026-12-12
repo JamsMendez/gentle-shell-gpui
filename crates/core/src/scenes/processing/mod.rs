@@ -379,14 +379,16 @@ impl Scene {
         nebula::draw(&mut builder, ms);
         self.centre.draw_base(&mut builder, &layout);
         self.sphere.draw(&mut builder, &layout, clock.progress);
-        bands::draw_back(&mut builder, &layout, clock.progress);
+        // Both band passes draw the same geometry: computed once.
+        let folding_bands = bands::Bands::at(layout.min_d, clock.progress);
+        bands::draw_back_of(&mut builder, &layout, &folding_bands);
         self.centre
             .draw_orbit_blocks(&mut builder, &layout, clock.phase);
         self.centre
             .draw_octagon(&mut builder, &layout, clock.progress, clock.pulse);
         self.centre
             .draw_tetrahedron(&mut builder, &layout, clock.progress);
-        bands::draw_front(&mut builder, &layout, clock.progress);
+        bands::draw_front_of(&mut builder, &layout, &folding_bands);
         self.centre.draw_rays(&mut builder, &layout, clock.phase);
         self.centre.draw_core(&mut builder, &layout, clock.phase);
         builder.finish()

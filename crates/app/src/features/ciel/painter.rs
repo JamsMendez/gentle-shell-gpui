@@ -8,7 +8,9 @@
 //! ops) maps to GPUI as follows:
 //! - circles: rounded quads;
 //! - polygon batches: one filled path per batch, tessellated with the
-//!   nonzero rule so overlaps fill once. Rings only turn from frame to
+//!   nonzero rule so overlaps fill once; a batch of one convex triangle or
+//!   quad is filled as a fan of its own points instead, the same area
+//!   without the tessellator ([`tessellate`]). Rings only turn from frame to
 //!   frame, so a batch is tessellated once and its triangles are turned
 //!   while it stays the same turned shape ([`rigid_turn`]);
 //! - polylines: stroked paths; GPUI's stroker has butt caps and miter
@@ -16,8 +18,8 @@
 //!   ([`round_cap`]) and joins stay mitered (the scenes' turns are
 //!   shallow);
 //! - segments: two triangles each ([`segment_quad`], what the stroker
-//!   would make), lines of one 8-bit alpha step sharing a path, with round
-//!   caps as above;
+//!   would make), lines of one 8-bit alpha step sharing a path
+//!   ([`AlphaStepGroups`], ascending steps), with round caps as above;
 //! - a polygon batch or polyline that has kept its shape, only turning,
 //!   for [`MASK_AFTER`] frames (rings and their borders) is baked as an
 //!   alpha mask instead (an SVG GPUI rasterizes once into its atlas,
@@ -57,7 +59,7 @@
 //! motion, so it never holds a shaken frame; the alert's end draws again.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher as _};
 use std::ops::Range;
@@ -66,12 +68,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{
-    MaskInk, MotionClock, PaintRun, RaphaelPacer, TurningMask, alpha_step, device_snap, paint_runs,
-    rigid_turn, round_cap, segment_quad, stream_to_bake, turning_mask,
+    AlphaStepGroups, MaskInk, MotionClock, PaintRun, RaphaelPacer, TurningMask, device_snap,
+    paint_runs, rigid_turn, round_cap, segment_quad, stream_to_bake, turning_mask,
 };
 use gentle_core::scenes::alert::AlertKind;
 use gentle_core::scenes::alert::overlay::{AlertScene, Overlay, SceneClock, State};
-use gentle_core::scenes::kit::frame::{Frame, Op, Point as At, Rgb, Segment};
+use gentle_core::scenes::kit::frame::{Frame, Op, Point as At, Rgb};
 use gentle_core::scenes::kit::raster::Bitmap;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Corners, FillOptions, FillRule, Hsla,
@@ -166,14 +168,27 @@ struct Kept {
 
 impl Kept {
     fn new(shapes: &[Vec<At>], ink: MaskInk) -> Self {
+        Self::with_reference(shapes.to_vec(), ink)
+    }
+
+    /// Kept anew as [`Kept::new`] would, reusing the reference's room.
+    fn renew(&mut self, shapes: &[Vec<At>], ink: MaskInk) {
+        let mut reference = std::mem::take(&mut self.reference);
+        shapes.clone_into(&mut reference);
+        *self = Self::with_reference(reference, ink);
+    }
+
+    /// A fresh slot for `reference`: the one place every field is set, so
+    /// [`Kept::new`] and [`Kept::renew`] cannot drift apart.
+    fn with_reference(reference: Vec<Vec<At>>, ink: MaskInk) -> Self {
         Self {
             ink,
-            reference: shapes.to_vec(),
             triangles: if ink == MaskInk::Fill {
-                tessellate(shapes)
+                tessellate(&reference)
             } else {
                 Vec::new()
             },
+            reference,
             held: 0,
             mask: None,
         }
@@ -656,6 +671,15 @@ fn color(color: Rgb, alpha: f32) -> Hsla {
     .into()
 }
 
+/// `paint` (as [`color`] makes it) at `alpha` instead: the very colour
+/// [`color`] gives at `alpha`, without working out its hue again.
+fn with_alpha(paint: Hsla, alpha: f32) -> Hsla {
+    Hsla {
+        a: alpha.clamp(0., 1.),
+        ..paint
+    }
+}
+
 /// Paint the shapes of `frame.ops[range]` in `bounds`. Each op paints in a
 /// layer of its own: one draw order for its many primitives (instead of
 /// each one placed in GPUI's bounds tree) while the ops keep theirs (GPUI
@@ -676,12 +700,15 @@ fn paint_shapes<I>(
         y: frame.height / 2.,
     };
     let mut kept_index = first_kept;
+    // Reused by every batch of segments of the run.
+    let mut groups = AlphaStepGroups::default();
     for op in &frame.ops[range] {
         window.paint_layer(bounds, |window| match op {
             Op::Circles {
                 color: rgb,
                 circles,
             } => {
+                let opaque = color(*rgb, 1.);
                 for circle in circles {
                     let r = circle.radius;
                     let square = Bounds::new(
@@ -691,7 +718,8 @@ fn paint_shapes<I>(
                         }),
                         size(px(2. * r), px(2. * r)),
                     );
-                    window.paint_quad(fill(square, color(*rgb, circle.alpha)).corner_radii(px(r)));
+                    let paint = with_alpha(opaque, circle.alpha);
+                    window.paint_quad(fill(square, paint).corner_radii(px(r)));
                 }
             }
             Op::Polygons {
@@ -771,19 +799,14 @@ fn paint_shapes<I>(
                 width,
                 segments,
             } => {
-                let mut steps: BTreeMap<u8, Vec<&Segment>> = BTreeMap::new();
-                for segment in segments {
-                    let step = alpha_step(segment.alpha);
-                    if step > 0 {
-                        steps.entry(step).or_default().push(segment);
-                    }
-                }
-                for (step, lines) in steps {
-                    let Some(first) = lines.first() else {
+                groups.group(segments.iter().map(|segment| segment.alpha));
+                let opaque = color(*rgb, 1.);
+                for (step, lines) in groups.steps() {
+                    let Some(&first) = lines.first() else {
                         continue;
                     };
-                    let mut path = Path::new(at(first.from));
-                    for line in &lines {
+                    let mut path = Path::new(at(segments[first].from));
+                    for line in lines.iter().map(|&i| &segments[i]) {
                         for [a, b, c] in segment_quad(line.from, line.to, *width)
                             .into_iter()
                             .flatten()
@@ -791,7 +814,7 @@ fn paint_shapes<I>(
                             path.push_triangle((at(a), at(b), at(c)), SOLID);
                         }
                     }
-                    for line in &lines {
+                    for line in lines.iter().map(|&i| &segments[i]) {
                         if line.round_from {
                             add_cap(&mut path, line.from, line.to, *width, at);
                         }
@@ -800,7 +823,7 @@ fn paint_shapes<I>(
                         }
                     }
                     if !path.vertices.is_empty() {
-                        window.paint_path(path, color(*rgb, f32::from(step) / 255.));
+                        window.paint_path(path, with_alpha(opaque, f32::from(step) / 255.));
                     }
                 }
             }
@@ -847,7 +870,10 @@ fn keep<'a>(
         .filter(|shape| shape.ink == ink)
         .and_then(|shape| rigid_turn(&shape.reference, shapes, centre, TURN_TOLERANCE));
     if turn.is_none() {
-        *slot = Some(Kept::new(shapes, ink));
+        match slot {
+            Some(shape) => shape.renew(shapes, ink),
+            None => *slot = Some(Kept::new(shapes, ink)),
+        }
     }
     let shape = slot.get_or_insert_with(|| Kept::new(shapes, ink));
     if turn.is_some() {
@@ -923,9 +949,41 @@ fn paint_mask(
 }
 
 /// The triangles that fill `polygons` once where they overlap (nonzero, as
-/// the JS fills one path), in frame pixels. Should the tessellator fail,
-/// each convex polygon as a fan (overlaps then fill twice).
+/// the JS fills one path), in frame pixels. A batch of one convex triangle
+/// or quad ([`small_convex`]) is a fan from its first point: the same area
+/// as the tessellator fills, with its own points, at a fraction of the
+/// cost. Any other batch is [`tessellated`].
 fn tessellate(polygons: &[Vec<At>]) -> Vec<[At; 3]> {
+    if let [polygon] = polygons
+        && small_convex(polygon)
+    {
+        return (1..polygon.len() - 1)
+            .map(|i| [polygon[0], polygon[i], polygon[i + 1]])
+            .collect();
+    }
+    tessellated(polygons)
+}
+
+/// Whether `polygon` is a triangle or quad that is convex and not
+/// degenerate: every point finite and the turns at its corners (the cross
+/// products of consecutive edges) all strictly of one sign. A fan of it
+/// then covers it exactly once.
+fn small_convex(polygon: &[At]) -> bool {
+    let n = polygon.len();
+    if !(3..=4).contains(&n) || !polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return false;
+    }
+    let turn = |i: usize| {
+        let (a, b, c) = (polygon[i], polygon[(i + 1) % n], polygon[(i + 2) % n]);
+        (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+    };
+    (0..n).all(|i| turn(i) > 0.) || (0..n).all(|i| turn(i) < 0.)
+}
+
+/// The triangles GPUI's tessellator fills `polygons` with, once where they
+/// overlap (nonzero). Should it fail, each convex polygon as a fan
+/// (overlaps then fill twice).
+fn tessellated(polygons: &[Vec<At>]) -> Vec<[At; 3]> {
     let to = |p: &At| point(px(p.x), px(p.y));
     let back = |p: Point<Pixels>| At {
         x: f32::from(p.x),
@@ -995,6 +1053,110 @@ fn render_image(bitmap: &Bitmap) -> Option<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renewed_slot_is_the_slot_new_makes() {
+        let square = |x: f32| {
+            vec![
+                At { x, y: 0. },
+                At { x: x + 4., y: 0. },
+                At { x: x + 4., y: 4. },
+                At { x, y: 4. },
+            ]
+        };
+        let stroke = MaskInk::Stroke {
+            width: 2.,
+            closed: true,
+        };
+        let state = |kept: &Kept| {
+            (
+                kept.ink,
+                kept.reference.clone(),
+                kept.triangles.clone(),
+                kept.held,
+                kept.mask.is_some(),
+            )
+        };
+        for (old_ink, new_ink) in [
+            (MaskInk::Fill, MaskInk::Fill),
+            (MaskInk::Fill, stroke),
+            (stroke, MaskInk::Fill),
+        ] {
+            // A slot held for a while, with a mask baked and more shapes
+            // than the new reference.
+            let mut kept = Kept::new(&[square(0.), square(10.), square(20.)], old_ink);
+            kept.held = 7;
+            kept.mask = Some((
+                Mask::new(TurningMask {
+                    left: 1.,
+                    top: 2.,
+                    side: 3.,
+                    svg: "<svg/>".into(),
+                }),
+                (0.25, 0.5, 2.),
+            ));
+            let shapes = [square(5.)];
+            kept.renew(&shapes, new_ink);
+            assert_eq!(
+                state(&kept),
+                state(&Kept::new(&shapes, new_ink)),
+                "{old_ink:?} -> {new_ink:?}"
+            );
+            assert!(kept.mask.is_none() && kept.held == 0);
+            assert_eq!(kept.triangles.is_empty(), new_ink != MaskInk::Fill);
+        }
+    }
+
+    #[test]
+    fn a_colour_at_another_alpha_is_the_colour_made_at_that_alpha() {
+        let bits = |paint: Hsla| [paint.h, paint.s, paint.l, paint.a].map(f32::to_bits);
+        let colours = [
+            Rgb { r: 0, g: 0, b: 0 },
+            Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            Rgb {
+                r: 120,
+                g: 200,
+                b: 255,
+            },
+            Rgb {
+                r: 255,
+                g: 64,
+                b: 32,
+            },
+            Rgb {
+                r: 17,
+                g: 17,
+                b: 90,
+            },
+        ];
+        let alphas = [
+            0.,
+            -0.,
+            1.,
+            0.5,
+            1. / 255.,
+            0.999,
+            -0.25,
+            1.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for rgb in colours {
+            let opaque = color(rgb, 1.);
+            for alpha in alphas {
+                assert_eq!(
+                    bits(with_alpha(opaque, alpha)),
+                    bits(color(rgb, alpha)),
+                    "{rgb:?} at {alpha}"
+                );
+            }
+        }
+    }
 
     #[gpui::test]
     fn the_scene_clock_stands_still_while_a_failure_shakes(cx: &mut gpui_kit::TestAppContext) {
@@ -1093,6 +1255,67 @@ mod tests {
             "{}",
             area(&triangles)
         );
+    }
+
+    fn p(x: f32, y: f32) -> At {
+        At { x, y }
+    }
+
+    /// The area `triangles` cover, counting overlaps twice.
+    fn area(triangles: &[[At; 3]]) -> f32 {
+        triangles
+            .iter()
+            .map(|[a, b, c]| 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs())
+            .sum()
+    }
+
+    #[test]
+    fn a_single_convex_triangle_or_quad_fills_as_a_fan_of_its_own_points() {
+        let triangle = vec![p(1., 2.), p(9., 3.), p(4., 8.)];
+        let quad = vec![p(0., 0.), p(10., 1.), p(12., 9.), p(-1., 7.)];
+        for (polygon, polygon_area) in [(triangle, 22.5), (quad, 85.5)] {
+            for polygon in [polygon.clone(), polygon.into_iter().rev().collect()] {
+                let batch = vec![polygon.clone()];
+                let fan = tessellate(&batch);
+                assert_eq!(fan.len(), polygon.len() - 2, "{polygon:?}");
+                assert!(
+                    fan.iter().flatten().all(|q| polygon.contains(q)),
+                    "its own points: {fan:?}"
+                );
+                // Not overlapping and not short of the polygon: its area,
+                // as the tessellator fills it.
+                assert!((area(&fan) - polygon_area).abs() < 1e-3, "{}", area(&fan));
+                let filled = tessellated(&batch);
+                assert!(
+                    (area(&filled) - polygon_area).abs() < 1e-3,
+                    "{}",
+                    area(&filled)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_batches_keep_the_tessellator() {
+        let concave = vec![p(0., 0.), p(10., 0.), p(3., 3.), p(0., 10.)];
+        let bow_tie = vec![p(0., 0.), p(10., 10.), p(10., 0.), p(0., 10.)];
+        let collinear = vec![p(0., 0.), p(5., 0.), p(10., 0.), p(10., 10.)];
+        let pentagon = vec![p(5., 0.), p(10., 4.), p(8., 10.), p(2., 10.), p(0., 4.)];
+        let two = vec![
+            vec![p(0., 0.), p(4., 0.), p(0., 4.)],
+            vec![p(10., 10.), p(14., 10.), p(10., 14.)],
+        ];
+        for batch in [
+            vec![concave],
+            vec![bow_tie],
+            vec![collinear],
+            vec![pentagon],
+            two,
+        ] {
+            assert_eq!(tessellate(&batch), tessellated(&batch), "{batch:?}");
+        }
+        assert!(!small_convex(&[p(0., 0.), p(f32::NAN, 0.), p(0., 4.)]));
+        assert!(!small_convex(&[p(0., 0.), p(f32::INFINITY, 0.), p(0., 4.)]));
     }
 
     #[test]

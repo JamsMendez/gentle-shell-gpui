@@ -908,33 +908,62 @@ pub fn turning_mask(
     })
 }
 
+/// The fewest slices a round cap is fanned in.
+const CAP_MIN_SLICES: usize = 4;
+/// The most slices a round cap is fanned in.
+const CAP_MAX_SLICES: usize = 16;
+
 /// The triangles of a round cap of `radius` at a line's `end`, bulging
 /// along `outward` (away from the line, any length): a half disc fanned
 /// from `end`, wholly beyond the line's butt end, so the two never
-/// overlap. GPUI's stroker draws butt caps only.
+/// overlap. GPUI's stroker draws butt caps only. None for an `outward` of
+/// no length or a `radius` that is not positive. The turns of the slices
+/// come from a table ([`cap_turns`]), so a cap allocates nothing and
+/// works out no sines.
 pub fn round_cap(
     end: crate::scenes::raphael::frame::Point,
     outward: crate::scenes::raphael::frame::Point,
     radius: f32,
-) -> Vec<[crate::scenes::raphael::frame::Point; 3]> {
+) -> impl ExactSizeIterator<Item = [crate::scenes::raphael::frame::Point; 3]> {
     use crate::scenes::raphael::frame::Point;
     let length = outward.x.hypot(outward.y);
-    if !(length > 0. && radius > 0.) {
-        return Vec::new();
-    }
+    let turns: &[(f32, f32)] = if length > 0. && radius > 0. {
+        cap_turns(((radius * 3.).ceil() as usize).clamp(CAP_MIN_SLICES, CAP_MAX_SLICES))
+    } else {
+        &[]
+    };
     let (dx, dy) = (outward.x / length, outward.y / length);
     // Across the line: one side of the half disc to the other.
     let (nx, ny) = (-dy, dx);
-    let slices = ((radius * 3.).ceil() as usize).clamp(4, 16);
-    let at = |i: usize| {
-        let angle = std::f32::consts::PI * i as f32 / slices as f32;
-        let (s, c) = angle.sin_cos();
+    let at = move |i: usize| {
+        let (s, c) = turns[i];
         Point {
             x: end.x + radius * (nx * c + dx * s),
             y: end.y + radius * (ny * c + dy * s),
         }
     };
-    (0..slices).map(|i| [end, at(i), at(i + 1)]).collect()
+    // A cap of `slices` slices has `slices + 1` turns.
+    let slices = turns.len().saturating_sub(1);
+    (0..slices).map(move |i| [end, at(i), at(i + 1)])
+}
+
+/// The `(sin, cos)` of `PI * i / slices` for `i` in `0..=slices`, for a
+/// round cap of `slices` slices ([`CAP_MIN_SLICES`] to [`CAP_MAX_SLICES`]):
+/// the very values `sin_cos` gives, worked out once for every cap.
+fn cap_turns(slices: usize) -> &'static [(f32, f32)] {
+    // One row per slice count, each with room for the most turns.
+    const COUNTS: usize = CAP_MAX_SLICES - CAP_MIN_SLICES + 1;
+    static TURNS: std::sync::LazyLock<[[(f32, f32); CAP_MAX_SLICES + 1]; COUNTS]> =
+        std::sync::LazyLock::new(|| {
+            std::array::from_fn(|k| {
+                let slices = k + CAP_MIN_SLICES;
+                std::array::from_fn(|i| {
+                    let angle = std::f32::consts::PI * i as f32 / slices as f32;
+                    angle.sin_cos()
+                })
+            })
+        });
+    &TURNS[slices - CAP_MIN_SLICES][..=slices]
 }
 
 /// The two triangles of a line from `from` to `to`, `width` wide with butt
@@ -966,6 +995,62 @@ pub fn segment_quad(
 /// of a batch with the same step are stroked as one path.
 pub fn alpha_step(alpha: f32) -> u8 {
     (alpha.clamp(0., 1.) * 255.).round() as u8
+}
+
+/// The lines of a batch grouped by [`alpha_step`], as the painter strokes
+/// them (one path per step): the steps above 0 that have lines, ascending,
+/// each with its lines' indices in batch order (a line of step 0 shows
+/// nothing). One grouping is reused batch after batch, so grouping
+/// allocates only while batches grow.
+pub struct AlphaStepGroups {
+    /// The lines' indices, by step and then in batch order.
+    order: Vec<usize>,
+    /// Where each step's lines start in `order`; `starts[256]` is the end.
+    starts: [usize; 257],
+}
+
+impl Default for AlphaStepGroups {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            starts: [0; 257],
+        }
+    }
+}
+
+impl AlphaStepGroups {
+    /// Group the lines of `alphas` (one alpha a line, in batch order),
+    /// replacing the last grouping.
+    pub fn group(&mut self, alphas: impl Iterator<Item = f32> + Clone) {
+        let mut counts = [0usize; 256];
+        for alpha in alphas.clone() {
+            counts[usize::from(alpha_step(alpha))] += 1;
+        }
+        let mut start = 0;
+        for (step, count) in counts.iter().enumerate() {
+            self.starts[step] = start;
+            start += count;
+        }
+        self.starts[256] = start;
+        self.order.clear();
+        self.order.resize(start, 0);
+        let mut next = self.starts;
+        for (line, alpha) in alphas.enumerate() {
+            let step = usize::from(alpha_step(alpha));
+            self.order[next[step]] = line;
+            next[step] += 1;
+        }
+    }
+
+    /// The steps above 0 that have lines, ascending, each with its lines'
+    /// indices in batch order.
+    pub fn steps(&self) -> impl Iterator<Item = (u8, &[usize])> {
+        (1..=u8::MAX).filter_map(|step| {
+            let step_at = usize::from(step);
+            let lines = &self.order[self.starts[step_at]..self.starts[step_at + 1]];
+            (!lines.is_empty()).then_some((step, lines))
+        })
+    }
 }
 
 /// The streamed image (one that changes as the scene runs, as Raphael's
@@ -2503,7 +2588,7 @@ mod tests {
     #[test]
     fn a_round_cap_is_a_half_disc_beyond_the_end() {
         let end = p(10., 10.);
-        let cap = round_cap(end, p(3., 0.), 2.);
+        let cap: Vec<_> = round_cap(end, p(3., 0.), 2.).collect();
         assert!(cap.len() >= 4, "{}", cap.len());
         let mut area = 0.;
         for [a, b, c] in &cap {
@@ -2524,8 +2609,102 @@ mod tests {
         let ys: Vec<f32> = cap.iter().flat_map(|t| [t[1].y, t[2].y]).collect();
         assert!(ys.iter().any(|y| (y - 12.).abs() < 1e-4));
         assert!(ys.iter().any(|y| (y - 8.).abs() < 1e-4));
-        assert!(round_cap(end, p(0., 0.), 2.).is_empty(), "no direction");
-        assert!(round_cap(end, p(1., 0.), 0.).is_empty(), "no width");
+        assert!(
+            round_cap(end, p(0., 0.), 2.).next().is_none(),
+            "no direction"
+        );
+        assert!(round_cap(end, p(1., 0.), 0.).next().is_none(), "no width");
+    }
+
+    #[test]
+    fn a_round_cap_has_exactly_the_triangles_of_its_turns_worked_out_each_time() {
+        // The cap as the sines and cosines of every slice give it.
+        let direct = |end: Point, outward: Point, radius: f32| -> Vec<[Point; 3]> {
+            let length = outward.x.hypot(outward.y);
+            if !(length > 0. && radius > 0.) {
+                return Vec::new();
+            }
+            let (dx, dy) = (outward.x / length, outward.y / length);
+            let (nx, ny) = (-dy, dx);
+            let slices = ((radius * 3.).ceil() as usize).clamp(CAP_MIN_SLICES, CAP_MAX_SLICES);
+            let at = |i: usize| {
+                let angle = std::f32::consts::PI * i as f32 / slices as f32;
+                let (s, c) = angle.sin_cos();
+                p(
+                    end.x + radius * (nx * c + dx * s),
+                    end.y + radius * (ny * c + dy * s),
+                )
+            };
+            (0..slices).map(|i| [end, at(i), at(i + 1)]).collect()
+        };
+        let bits = |triangles: &[[Point; 3]]| -> Vec<u32> {
+            triangles
+                .iter()
+                .flatten()
+                .flat_map(|q| [q.x.to_bits(), q.y.to_bits()])
+                .collect()
+        };
+        let ends = [p(10., 10.), p(-3.25, 140.7), p(0.1, -0.3)];
+        let outwards = [
+            p(3., 0.),
+            p(0., -2.),
+            p(-1.5, 2.5),
+            p(1e-3, 7.),
+            p(-4., -4.),
+        ];
+        // Every slice count, and radii below and past them.
+        let mut radii: Vec<(f32, Option<usize>)> = (CAP_MIN_SLICES..=CAP_MAX_SLICES)
+            .map(|slices| ((slices as f32 - 0.5) / 3., Some(slices)))
+            .collect();
+        radii.extend([
+            (0.2, Some(CAP_MIN_SLICES)),
+            (1., Some(CAP_MIN_SLICES)),
+            (9., Some(CAP_MAX_SLICES)),
+            (1e6, Some(CAP_MAX_SLICES)),
+        ]);
+        for end in ends {
+            for outward in outwards {
+                for (radius, slices) in &radii {
+                    let cap: Vec<_> = round_cap(end, outward, *radius).collect();
+                    assert_eq!(Some(cap.len()), *slices, "radius {radius}");
+                    assert_eq!(
+                        bits(&cap),
+                        bits(&direct(end, outward, *radius)),
+                        "{end:?} {outward:?} {radius}"
+                    );
+                }
+                for radius in [0., -2., f32::NAN] {
+                    assert_eq!(round_cap(end, outward, radius).len(), 0, "radius {radius}");
+                }
+            }
+            for outward in [p(0., 0.), p(f32::NAN, 1.)] {
+                assert_eq!(round_cap(end, outward, 2.).len(), 0, "{outward:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lines_group_by_alpha_step_ascending_and_in_batch_order() {
+        let mut groups = AlphaStepGroups::default();
+        let grouped = |groups: &AlphaStepGroups| -> Vec<(u8, Vec<usize>)> {
+            groups
+                .steps()
+                .map(|(step, lines)| (step, lines.to_vec()))
+                .collect()
+        };
+        groups.group([0.5, 1., 0., 0.5, 0.2, 1., 0.501, -1.].into_iter());
+        assert_eq!(
+            grouped(&groups),
+            [(51, vec![4]), (128, vec![0, 3, 6]), (255, vec![1, 5])],
+            "step 0 (lines 2 and 7) paints nothing"
+        );
+        // Grouped again: nothing of the last batch stays.
+        groups.group([0.2, 0.2].into_iter());
+        assert_eq!(grouped(&groups), [(51, vec![0, 1])]);
+        groups.group([0., 0.].into_iter());
+        assert!(grouped(&groups).is_empty());
+        groups.group(std::iter::empty());
+        assert!(grouped(&groups).is_empty());
     }
 
     #[test]
