@@ -22,18 +22,38 @@ pub(crate) const CONTEXT: &str = "Terminal";
 /// go to that program instead.
 pub(crate) const ALT_SCREEN: &str = "alt_screen";
 
+/// Set on the terminal's key context while vi mode is on: every binding of
+/// the terminal keeps applying, and vi mode's own ones too.
+pub(crate) const VI: &str = "vi";
+
+/// The terminal's key context while vi mode is on (at the shell prompt).
+#[cfg(test)]
+pub(crate) const VI_CONTEXT: &str = "Terminal vi";
+
+/// Where vi mode's own bindings apply: a terminal in vi mode, unless pane
+/// mode (the workspace's) has the keys.
+const VI_BINDINGS: &str = "Terminal && vi && !pane_mode";
+
 /// The focused terminal's key context: [`CONTEXT`], plus [`ALT_SCREEN`]
-/// while the program shows the alternate screen.
-pub(crate) fn key_context(alt_screen: bool) -> KeyContext {
+/// while the program shows the alternate screen and [`VI`] in vi mode.
+pub(crate) fn key_context(alt_screen: bool, vi: bool) -> KeyContext {
     let mut context = KeyContext::default();
     context.add(CONTEXT);
     if alt_screen {
         context.add(ALT_SCREEN);
     }
+    if vi {
+        context.add(VI);
+    }
     context
 }
 
-actions!(terminal, [Complete, BackTab, Copy, Paste]);
+// `ToggleViMode` turns the focused terminal's vi (copy) mode on or off;
+// `ViEscape` is Esc in vi mode (drop the selection, or leave vi mode).
+actions!(
+    terminal,
+    [Complete, BackTab, Copy, Paste, ToggleViMode, ViEscape]
+);
 
 /// A keystroke the terminal sends to the shell as if it were typed, through
 /// the same encoding as its other keys: the leader pressed twice delivers the
@@ -68,6 +88,16 @@ crate::app::shortcuts::define_shortcuts! {
     // shell's interrupt, even while text is selected elsewhere in the window.
     #[cfg(not(target_os = "macos"))]
     ("Terminal", "", "ctrl-c", gpui_kit::NoAction, Some(CONTEXT)),
+    // Vi mode: Esc is its own (the workspace would close an overlay with
+    // it), and the Ctrl chords it moves and selects with reach its key
+    // handler instead of any command (Windows' Ctrl+V paste included).
+    ("Terminal", "", "escape", ViEscape, Some(VI_BINDINGS)),
+    ("Terminal", "", "ctrl-u", gpui_kit::NoAction, Some(VI_BINDINGS)),
+    ("Terminal", "", "ctrl-d", gpui_kit::NoAction, Some(VI_BINDINGS)),
+    ("Terminal", "", "ctrl-b", gpui_kit::NoAction, Some(VI_BINDINGS)),
+    ("Terminal", "", "ctrl-f", gpui_kit::NoAction, Some(VI_BINDINGS)),
+    ("Terminal", "", "ctrl-v", gpui_kit::NoAction, Some(VI_BINDINGS)),
+    ("Terminal", "", "ctrl-c", gpui_kit::NoAction, Some(VI_BINDINGS)),
 }
 
 /// Whether this keystroke is ordinary text that the platform input handler
@@ -275,8 +305,9 @@ mod tests {
     use super::{altgr_composes, is_interrupt, is_text_input, key_to_bytes};
     use gpui_kit::{KeyContext, Keystroke, Modifiers, TestAppContext};
 
-    /// The action the app's key map routes `key` to while `contexts` (the
-    /// window's Root, then the focused view's) apply, if any.
+    /// The action the app's key map routes `key` (keystrokes split by
+    /// spaces) to while `contexts` (the window's Root, then the focused
+    /// view's) apply, if any.
     fn route(
         cx: &mut TestAppContext,
         key: &'static str,
@@ -296,9 +327,11 @@ mod tests {
         contexts: &[KeyContext],
     ) -> Option<&'static str> {
         let keymap = cx.update(|cx| cx.key_bindings());
-        let (route, pending) = keymap
-            .borrow()
-            .bindings_for_input(&[Keystroke::parse(key).unwrap()], contexts);
+        let input: Vec<Keystroke> = key
+            .split(' ')
+            .map(|stroke| Keystroke::parse(stroke).unwrap())
+            .collect();
+        let (route, pending) = keymap.borrow().bindings_for_input(&input, contexts);
         assert!(!pending, "{key} starts a longer binding sequence");
         route.first().map(|binding| binding.action().name())
     }
@@ -400,8 +433,8 @@ mod tests {
         cx.update(crate::app::bind_app_shortcuts);
         cx.update(super::bind_keys);
         let root = KeyContext::parse("Root").unwrap();
-        let full_screen = [root.clone(), super::key_context(true)];
-        let prompt = [root, super::key_context(false)];
+        let full_screen = [root.clone(), super::key_context(true, false)];
+        let prompt = [root, super::key_context(false, false)];
         assert_eq!(route_in(cx, "ctrl-v", &full_screen), None);
         if !cfg!(target_os = "macos") {
             for key in ["ctrl-shift-v", "shift-insert"] {
@@ -440,6 +473,38 @@ mod tests {
                 "outside a terminal Ctrl+C still copies"
             );
         }
+    }
+
+    /// In vi mode Esc is the terminal's (drop the selection or leave), not
+    /// the workspace's Close overlay, and the Ctrl chords vi mode uses reach
+    /// its key handler; with vi mode off Esc is untouched, and pane mode
+    /// keeps its own Esc.
+    #[gpui::test]
+    fn vi_mode_keys_are_the_terminals_own(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+        let vi = ["Root", "GentleWorkspace", super::VI_CONTEXT];
+        assert_eq!(routed_action(cx, "escape", &vi), "terminal::ViEscape");
+        assert_eq!(
+            routed_action(cx, "escape", &["Root", "GentleWorkspace", "Terminal"]),
+            "gentle::CloseOverlay",
+            "with vi mode off Esc is unchanged"
+        );
+        assert_eq!(
+            routed_action(
+                cx,
+                "escape",
+                &["Root", "GentleWorkspace pane_mode", super::VI_CONTEXT]
+            ),
+            "gentle::ExitPaneMode"
+        );
+        for key in ["ctrl-u", "ctrl-d", "ctrl-b", "ctrl-f", "ctrl-v", "ctrl-c"] {
+            assert_eq!(route(cx, key, &vi), None, "{key}");
+        }
+        assert_eq!(
+            routed_action(cx, "ctrl-space y", &vi),
+            "terminal::ToggleViMode"
+        );
     }
 
     /// AltGr+2 (`@`) and AltGr+E (`€`) are text when the platform flags

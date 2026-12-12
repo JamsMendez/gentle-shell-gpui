@@ -94,6 +94,8 @@ pub(crate) fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
         entry(p, "{", PrevWorkspace),
         entry(p, "shift-[", PrevWorkspace),
         entry(p, "space", TogglePaneMode),
+        // The focused terminal's vi (copy) mode; nothing elsewhere.
+        entry(p, "y", crate::features::terminal::ToggleViMode),
     ]
 }
 
@@ -1304,7 +1306,7 @@ mod tests {
         let expected: Vec<String> = [
             "h", "j", "k", "l", "z", "v", "s", "x", "u", "c", "t", "shift-c", "shift-a", "shift-t",
             "n", "p", "1", "2", "3", "4", "5", "6", "7", "8", "9", "i", "f", "g", "b", "shift-b",
-            "w", ":", "shift-;", "shift-w", "]", "[", "}", "shift-]", "{", "shift-[", "space",
+            "w", ":", "shift-;", "shift-w", "]", "[", "}", "shift-]", "{", "shift-[", "space", "y",
         ]
         .into_iter()
         .map(|key| format!("{DEFAULT_LEADER} {key}"))

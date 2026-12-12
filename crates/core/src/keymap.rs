@@ -1789,6 +1789,8 @@ mod tests {
             ("session::Abort", "Abort"),
             ("gentle::ResizePaneLeft", "Resize pane left"),
             ("gentle::OpenURL", "Open URL"),
+            ("terminal::ToggleViMode", "Toggle vi mode"),
+            ("terminal::ViEscape", "Vi escape"),
             ("Plain", "Plain"),
         ] {
             assert_eq!(action_label(name), label, "{name}");
