@@ -908,6 +908,11 @@ pub fn turning_mask(
     })
 }
 
+/// The fewest slices a round cap is fanned in.
+const CAP_MIN_SLICES: usize = 4;
+/// The most slices a round cap is fanned in.
+const CAP_MAX_SLICES: usize = 16;
+
 /// The triangles of a round cap of `radius` at a line's `end`, bulging
 /// along `outward` (away from the line, any length): a half disc fanned
 /// from `end`, wholly beyond the line's butt end, so the two never
@@ -923,7 +928,7 @@ pub fn round_cap(
     use crate::scenes::raphael::frame::Point;
     let length = outward.x.hypot(outward.y);
     let turns: &[(f32, f32)] = if length > 0. && radius > 0. {
-        cap_turns(((radius * 3.).ceil() as usize).clamp(4, 16))
+        cap_turns(((radius * 3.).ceil() as usize).clamp(CAP_MIN_SLICES, CAP_MAX_SLICES))
     } else {
         &[]
     };
@@ -943,19 +948,22 @@ pub fn round_cap(
 }
 
 /// The `(sin, cos)` of `PI * i / slices` for `i` in `0..=slices`, for a
-/// round cap of `slices` slices (4 to 16): the very values `sin_cos` gives,
-/// worked out once for every cap.
+/// round cap of `slices` slices ([`CAP_MIN_SLICES`] to [`CAP_MAX_SLICES`]):
+/// the very values `sin_cos` gives, worked out once for every cap.
 fn cap_turns(slices: usize) -> &'static [(f32, f32)] {
-    static TURNS: std::sync::LazyLock<[[(f32, f32); 17]; 13]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|k| {
-            let slices = k + 4;
-            std::array::from_fn(|i| {
-                let angle = std::f32::consts::PI * i as f32 / slices as f32;
-                angle.sin_cos()
+    // One row per slice count, each with room for the most turns.
+    const COUNTS: usize = CAP_MAX_SLICES - CAP_MIN_SLICES + 1;
+    static TURNS: std::sync::LazyLock<[[(f32, f32); CAP_MAX_SLICES + 1]; COUNTS]> =
+        std::sync::LazyLock::new(|| {
+            std::array::from_fn(|k| {
+                let slices = k + CAP_MIN_SLICES;
+                std::array::from_fn(|i| {
+                    let angle = std::f32::consts::PI * i as f32 / slices as f32;
+                    angle.sin_cos()
+                })
             })
-        })
-    });
-    &TURNS[slices - 4][..=slices]
+        });
+    &TURNS[slices - CAP_MIN_SLICES][..=slices]
 }
 
 /// The two triangles of a line from `from` to `to`, `width` wide with butt
@@ -2618,7 +2626,7 @@ mod tests {
             }
             let (dx, dy) = (outward.x / length, outward.y / length);
             let (nx, ny) = (-dy, dx);
-            let slices = ((radius * 3.).ceil() as usize).clamp(4, 16);
+            let slices = ((radius * 3.).ceil() as usize).clamp(CAP_MIN_SLICES, CAP_MAX_SLICES);
             let at = |i: usize| {
                 let angle = std::f32::consts::PI * i as f32 / slices as f32;
                 let (s, c) = angle.sin_cos();
@@ -2644,15 +2652,15 @@ mod tests {
             p(1e-3, 7.),
             p(-4., -4.),
         ];
-        // Every slice count 4..=16, and radii below and past them.
-        let mut radii: Vec<(f32, Option<usize>)> = (4..=16)
+        // Every slice count, and radii below and past them.
+        let mut radii: Vec<(f32, Option<usize>)> = (CAP_MIN_SLICES..=CAP_MAX_SLICES)
             .map(|slices| ((slices as f32 - 0.5) / 3., Some(slices)))
             .collect();
         radii.extend([
-            (0.2, Some(4)),
-            (1., Some(4)),
-            (9., Some(16)),
-            (1e6, Some(16)),
+            (0.2, Some(CAP_MIN_SLICES)),
+            (1., Some(CAP_MIN_SLICES)),
+            (9., Some(CAP_MAX_SLICES)),
+            (1e6, Some(CAP_MAX_SLICES)),
         ]);
         for end in ends {
             for outward in outwards {

@@ -168,30 +168,30 @@ struct Kept {
 
 impl Kept {
     fn new(shapes: &[Vec<At>], ink: MaskInk) -> Self {
-        Self {
-            ink,
-            reference: shapes.to_vec(),
-            triangles: if ink == MaskInk::Fill {
-                tessellate(shapes)
-            } else {
-                Vec::new()
-            },
-            held: 0,
-            mask: None,
-        }
+        Self::with_reference(shapes.to_vec(), ink)
     }
 
     /// Kept anew as [`Kept::new`] would, reusing the reference's room.
     fn renew(&mut self, shapes: &[Vec<At>], ink: MaskInk) {
-        self.ink = ink;
-        shapes.clone_into(&mut self.reference);
-        self.triangles = if ink == MaskInk::Fill {
-            tessellate(shapes)
-        } else {
-            Vec::new()
-        };
-        self.held = 0;
-        self.mask = None;
+        let mut reference = std::mem::take(&mut self.reference);
+        shapes.clone_into(&mut reference);
+        *self = Self::with_reference(reference, ink);
+    }
+
+    /// A fresh slot for `reference`: the one place every field is set, so
+    /// [`Kept::new`] and [`Kept::renew`] cannot drift apart.
+    fn with_reference(reference: Vec<Vec<At>>, ink: MaskInk) -> Self {
+        Self {
+            ink,
+            triangles: if ink == MaskInk::Fill {
+                tessellate(&reference)
+            } else {
+                Vec::new()
+            },
+            reference,
+            held: 0,
+            mask: None,
+        }
     }
 }
 
@@ -1053,6 +1053,110 @@ fn render_image(bitmap: &Bitmap) -> Option<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renewed_slot_is_the_slot_new_makes() {
+        let square = |x: f32| {
+            vec![
+                At { x, y: 0. },
+                At { x: x + 4., y: 0. },
+                At { x: x + 4., y: 4. },
+                At { x, y: 4. },
+            ]
+        };
+        let stroke = MaskInk::Stroke {
+            width: 2.,
+            closed: true,
+        };
+        let state = |kept: &Kept| {
+            (
+                kept.ink,
+                kept.reference.clone(),
+                kept.triangles.clone(),
+                kept.held,
+                kept.mask.is_some(),
+            )
+        };
+        for (old_ink, new_ink) in [
+            (MaskInk::Fill, MaskInk::Fill),
+            (MaskInk::Fill, stroke),
+            (stroke, MaskInk::Fill),
+        ] {
+            // A slot held for a while, with a mask baked and more shapes
+            // than the new reference.
+            let mut kept = Kept::new(&[square(0.), square(10.), square(20.)], old_ink);
+            kept.held = 7;
+            kept.mask = Some((
+                Mask::new(TurningMask {
+                    left: 1.,
+                    top: 2.,
+                    side: 3.,
+                    svg: "<svg/>".into(),
+                }),
+                (0.25, 0.5, 2.),
+            ));
+            let shapes = [square(5.)];
+            kept.renew(&shapes, new_ink);
+            assert_eq!(
+                state(&kept),
+                state(&Kept::new(&shapes, new_ink)),
+                "{old_ink:?} -> {new_ink:?}"
+            );
+            assert!(kept.mask.is_none() && kept.held == 0);
+            assert_eq!(kept.triangles.is_empty(), new_ink != MaskInk::Fill);
+        }
+    }
+
+    #[test]
+    fn a_colour_at_another_alpha_is_the_colour_made_at_that_alpha() {
+        let bits = |paint: Hsla| [paint.h, paint.s, paint.l, paint.a].map(f32::to_bits);
+        let colours = [
+            Rgb { r: 0, g: 0, b: 0 },
+            Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            Rgb {
+                r: 120,
+                g: 200,
+                b: 255,
+            },
+            Rgb {
+                r: 255,
+                g: 64,
+                b: 32,
+            },
+            Rgb {
+                r: 17,
+                g: 17,
+                b: 90,
+            },
+        ];
+        let alphas = [
+            0.,
+            -0.,
+            1.,
+            0.5,
+            1. / 255.,
+            0.999,
+            -0.25,
+            1.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for rgb in colours {
+            let opaque = color(rgb, 1.);
+            for alpha in alphas {
+                assert_eq!(
+                    bits(with_alpha(opaque, alpha)),
+                    bits(color(rgb, alpha)),
+                    "{rgb:?} at {alpha}"
+                );
+            }
+        }
+    }
 
     #[gpui::test]
     fn the_scene_clock_stands_still_while_a_failure_shakes(cx: &mut gpui_kit::TestAppContext) {
