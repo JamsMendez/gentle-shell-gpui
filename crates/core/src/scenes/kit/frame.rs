@@ -280,15 +280,27 @@ impl<I> FrameBuilder<I> {
     /// Independent lines of scene `width`, cut at the outer fade radius and
     /// split into fading pieces through the fade ring.
     pub fn segments(&mut self, color: Rgb, width: f64, cap: LineCap, lines: &[SceneLine]) {
+        self.segments_of(color, width, cap, lines.iter().copied());
+    }
+
+    /// [`Self::segments`] of lines made on the way, without a slice of
+    /// them.
+    pub(crate) fn segments_of(
+        &mut self,
+        color: Rgb,
+        width: f64,
+        cap: LineCap,
+        lines: impl ExactSizeIterator<Item = SceneLine>,
+    ) {
         let (cx, cy) = self.centre();
         let round = cap == LineCap::Round;
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity(lines.len());
         for line in lines {
             let a = self.to_screen(line.from);
             let b = self.to_screen(line.to);
             let along = |t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
             let pieces = fade_line((a.0 - cx, a.1 - cy), (b.0 - cx, b.1 - cy), self.min_side());
-            for piece in pieces {
+            for piece in pieces.iter() {
                 let alpha = line.alpha * piece.fade;
                 if alpha <= 0.0 {
                     continue;

@@ -80,24 +80,67 @@ pub(crate) struct FadedPiece {
     pub fade: f64,
 }
 
+/// The most pieces [`fade_line`] cuts a line into: a stretch inside the
+/// inner radius between two stretches through the fade ring.
+const MAX_FADED_PIECES: usize = 2 * EDGE_FADE_PIECES + 1;
+
+/// The pieces of one [`fade_line`], in order along the line, without an
+/// allocation (it runs for every line of every frame); a slice of
+/// [`FadedPiece`]s.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FadedPieces {
+    pieces: [FadedPiece; MAX_FADED_PIECES],
+    len: usize,
+}
+
+impl FadedPieces {
+    fn push(&mut self, piece: FadedPiece) {
+        self.pieces[self.len] = piece;
+        self.len += 1;
+    }
+}
+
+impl std::ops::Deref for FadedPieces {
+    type Target = [FadedPiece];
+
+    fn deref(&self) -> &[FadedPiece] {
+        &self.pieces[..self.len]
+    }
+}
+
 /// Cuts the line `a -> b` (relative to the fade centre) at the outer fade
 /// radius and into [`EDGE_FADE_PIECES`] pieces wherever it runs through the
 /// fade ring. Stretches inside the inner radius stay whole with fade 1.
-pub(crate) fn fade_line(a: (f64, f64), b: (f64, f64), min_d: f64) -> Vec<FadedPiece> {
+pub(crate) fn fade_line(a: (f64, f64), b: (f64, f64), min_d: f64) -> FadedPieces {
     let outer = min_d * MINI_EDGE_FADE_OUTER;
     let inner = min_d * MINI_EDGE_FADE_INNER;
     let d = (b.0 - a.0, b.1 - a.1);
     let at = |t: f64| (a.0 + d.0 * t).hypot(a.1 + d.1 * t);
-    let Some((start, end)) = inside_circle(a, d, outer) else {
-        return Vec::new();
+    let mut pieces = FadedPieces {
+        pieces: [FadedPiece {
+            t0: 0.0,
+            t1: 0.0,
+            fade: 0.0,
+        }; MAX_FADED_PIECES],
+        len: 0,
     };
-    let mut cuts = vec![start];
+    let Some((start, end)) = inside_circle(a, d, outer) else {
+        return pieces;
+    };
+    // `start`, the inner radius's cuts strictly between, `end`.
+    let mut cuts = [start; 4];
+    let mut cut_count = 1;
     if let Some((t0, t1)) = inside_circle(a, d, inner) {
-        cuts.extend([t0, t1].into_iter().filter(|t| *t > start && *t < end));
+        for t in [t0, t1] {
+            if t > start && t < end {
+                cuts[cut_count] = t;
+                cut_count += 1;
+            }
+        }
     }
-    cuts.push(end);
-    let mut pieces = Vec::new();
-    for pair in cuts.windows(2) {
+    cuts[cut_count] = end;
+    cut_count += 1;
+    for pair in cuts[..cut_count].windows(2) {
         let (s, e) = (pair[0], pair[1]);
         if e <= s {
             continue;

@@ -113,22 +113,21 @@ pub fn draw_glow_segments<I>(
     let blur = style.blur(blur);
     let (glow_color, glow_alpha) = style.glow;
     let zoom = builder.zoom();
-    let with_alpha = |alpha: f64| -> Vec<SceneLine> {
+    let with_alpha = |alpha: f64| {
         lines
             .iter()
-            .map(|&(from, to)| SceneLine { from, to, alpha })
-            .collect()
+            .map(move |&(from, to)| SceneLine { from, to, alpha })
     };
     // `shadowBlur` is not zoomed: the bands are laid out in final pixels.
     for (width_px, layer_alpha) in glow_fallback_strokes(width * zoom, blur, alpha * glow_alpha) {
-        builder.segments(
+        builder.segments_of(
             glow_color,
             width_px / zoom,
             LineCap::Round,
-            &with_alpha(layer_alpha),
+            with_alpha(layer_alpha),
         );
     }
-    builder.segments(style.stroke, width, LineCap::Round, &with_alpha(alpha));
+    builder.segments_of(style.stroke, width, LineCap::Round, with_alpha(alpha));
 }
 
 #[cfg(test)]

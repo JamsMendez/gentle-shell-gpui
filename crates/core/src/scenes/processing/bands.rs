@@ -47,8 +47,11 @@
 //!
 //! - `pub fn draw_back(builder: &mut FrameBuilder, layout: &Layout, progress: f64)`
 //! - `pub fn draw_front(builder: &mut FrameBuilder, layout: &Layout, progress: f64)`
-
-use std::collections::BTreeMap;
+//!
+//! [`Scene::frame`](super::Scene::frame) computes both bands' geometry
+//! once ([`Bands::at`]) and hands it to both passes ([`draw_back_of`],
+//! [`draw_front_of`]): the same values the two functions above compute
+//! each.
 
 use super::{
     ANIMATION_CYCLE_DURATION, BAND_CIRCUIT_SECONDS, BAND_TURNAROUND_FRACTION, FOLDING_BAND_SPEEDS,
@@ -308,26 +311,52 @@ pub fn edge_alpha(points: &BandPoints, i: usize) -> f64 {
     0.08 + (1.0 - (points.front[i] + points.front[i + 1]) * 0.5) * 0.22
 }
 
+/// Both bands' parameters and points at one `progress`, for a frame of
+/// short side `min_d`: what the back and front passes share.
+#[derive(Clone, Debug)]
+pub(super) struct Bands([(BandParameters, BandPoints); 2]);
+
+impl Bands {
+    pub(super) fn at(min_d: f64, progress: f64) -> Self {
+        Self(folding_band_parameters(min_d, progress).map(|band| {
+            let points = band_points(min_d, &band);
+            (band, points)
+        }))
+    }
+}
+
 /// `drawAtomicOrbits` (mini, `layers.js:1530`): both bands whole.
 pub fn draw_back(builder: &mut FrameBuilder, layout: &Layout, progress: f64) {
-    for band in &folding_band_parameters(layout.min_d, progress) {
-        let points = band_points(layout.min_d, band);
+    draw_back_of(builder, layout, &Bands::at(layout.min_d, progress));
+}
+
+/// [`draw_back`] of bands already computed for `layout`.
+pub(super) fn draw_back_of(builder: &mut FrameBuilder, layout: &Layout, bands: &Bands) {
+    for (band, points) in &bands.0 {
         let all: Vec<usize> = (0..points.segments()).collect();
-        draw_band(builder, layout, band, &points, &all);
+        draw_band(builder, layout, band, points, &all);
     }
 }
 
 /// `drawAtomicOrbitsFront` (mini, `layers.js:1538`): the near half of
 /// each band (`drawFoldingBandFront`), over the octagon and the prism.
 pub fn draw_front(builder: &mut FrameBuilder, layout: &Layout, progress: f64) {
-    for band in &folding_band_parameters(layout.min_d, progress) {
-        let points = band_points(layout.min_d, band);
+    draw_front_of(builder, layout, &Bands::at(layout.min_d, progress));
+}
+
+/// [`draw_front`] of bands already computed for `layout`.
+pub(super) fn draw_front_of(builder: &mut FrameBuilder, layout: &Layout, bands: &Bands) {
+    for (band, points) in &bands.0 {
         let near: Vec<usize> = (0..points.segments()).filter(|&i| points.near(i)).collect();
         if !near.is_empty() {
-            draw_band(builder, layout, band, &points, &near);
+            draw_band(builder, layout, band, points, &near);
         }
     }
 }
+
+/// The fill batches of one band: one slot per rounded fade step, `0..=`
+/// [`BAND_FILL_FADE_STEPS`] (a fade is in `0..=1`).
+const FILL_BATCHES: usize = BAND_FILL_FADE_STEPS as usize + 1;
 
 /// The fill, edge strokes and glowing outline of the `segments` of one
 /// band (`drawMiniFoldingBand` / `drawFoldingBandFront`).
@@ -350,7 +379,8 @@ fn draw_band(
     // The white fill, batched by quantized edge fade.
     let (fx, fy) = builder.centre();
     let min_side = builder.min_side();
-    let mut batches: BTreeMap<u32, (f64, Vec<Vec<ScenePoint>>)> = BTreeMap::new();
+    let mut batches: [(f64, Vec<Vec<ScenePoint>>); FILL_BATCHES] =
+        std::array::from_fn(|_| (1.0, Vec::new()));
     for &i in segments {
         let quad = vec![
             place(points.left[i]),
@@ -369,11 +399,16 @@ fn draw_band(
         if step == 0 {
             continue;
         }
-        let batch = batches.entry(step).or_insert((1.0, Vec::new()));
+        let batch = &mut batches[step as usize];
         batch.0 = batch.0.min(fade);
         batch.1.push(quad);
     }
-    for (step, (min_fade, quads)) in batches.into_iter().rev() {
+    // Highest step first, as the steps' order has it.
+    for (step, (min_fade, quads)) in batches.into_iter().enumerate().rev() {
+        if quads.is_empty() {
+            continue;
+        }
+        let step = step as u32;
         // The builder multiplies in the fade of the batch's farthest
         // vertex (`min_fade`); this leaves the rounded fade.
         let alpha = f64::from(step) / BAND_FILL_FADE_STEPS / min_fade;
