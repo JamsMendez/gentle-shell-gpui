@@ -40,9 +40,13 @@
 //! speed at any frame rate. It moves while the block is drawn and the
 //! window lets motion run (in front, or behind with Animate in the
 //! background: `backdrop::window_lets_move`), and not with reduced motion;
-//! otherwise it holds its last frame. A block that isn't drawn asks for no
-//! frames. The view is cached where it is placed (`ScenePage`), so the
-//! window's other redraws reuse its last frame.
+//! otherwise it holds its last frame. A window that holds motion also
+//! holds the scene's clock ([`MotionClock`]): a redraw meanwhile (a
+//! stream's image baked, the window refreshed) shows the frame it held
+//! instead of the scene further on, so nothing keeps drawing it, and once
+//! motion runs again the scene resumes from that frame. A block that isn't
+//! drawn asks for no frames. The view is cached where it is placed
+//! (`ScenePage`), so the window's other redraws reuse its last frame.
 //!
 //! An alert ([`SceneView::set_alert`]) draws its overlay
 //! (`gentle_core::scenes::alert::overlay`) over the scene with the same
@@ -62,8 +66,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gentle_core::ciel::{
-    MaskInk, PaintRun, RaphaelPacer, TurningMask, alpha_step, device_snap, paint_runs, rigid_turn,
-    round_cap, segment_quad, stream_to_bake, turning_mask,
+    MaskInk, MotionClock, PaintRun, RaphaelPacer, TurningMask, alpha_step, device_snap, paint_runs,
+    rigid_turn, round_cap, segment_quad, stream_to_bake, turning_mask,
 };
 use gentle_core::scenes::alert::AlertKind;
 use gentle_core::scenes::alert::overlay::{AlertScene, Overlay, SceneClock, State};
@@ -209,6 +213,11 @@ pub struct SceneView<S: SceneModel> {
     /// The scene's time on that clock, held back by the alerts' shakes,
     /// and the alert showing.
     clock: SceneClock,
+    /// The scene's time past the alerts, held while the window holds
+    /// motion ([`Self::frame_ms`]).
+    motion: MotionClock,
+    /// The scene's time (past the alerts) the last frame drew at.
+    drawn_at: Option<f64>,
     /// The alert showing ([`Self::set_alert`]).
     alert: Option<SceneAlert>,
     /// Draws again when the alert is over.
@@ -243,6 +252,8 @@ impl<S: SceneModel> SceneView<S> {
             scene: S::default(),
             started: Instant::now(),
             clock: SceneClock::default(),
+            motion: MotionClock::default(),
+            drawn_at: None,
             alert: None,
             alert_end: None,
             overlay_kept: Rc::default(),
@@ -315,9 +326,25 @@ impl<S: SceneModel> SceneView<S> {
         self.alert
     }
 
-    /// The scene's time at `ms` of the view's clock.
+    /// The scene's time at `ms` of the view's clock, for a test.
+    #[cfg(test)]
     pub fn scene_ms(&self, ms: f64) -> f64 {
-        self.clock.scene_ms(ms)
+        self.motion.ms(self.clock.scene_ms(ms))
+    }
+
+    /// The scene's time for a frame drawn at `ms` of the view's clock, the
+    /// window letting motion run (`moving`) or not. Held, the scene stays
+    /// at the last frame drawn, so a redraw shows it again; running again,
+    /// it goes on from there.
+    pub fn frame_ms(&mut self, ms: f64, moving: bool) -> f64 {
+        let unheld = self.clock.scene_ms(ms);
+        if moving {
+            self.motion.run(unheld);
+        } else {
+            self.motion.hold(self.drawn_at.unwrap_or(unheld));
+        }
+        self.drawn_at = Some(unheld);
+        self.motion.ms(unheld)
     }
 
     /// When the view started, for a test.
@@ -481,14 +508,13 @@ impl<S: SceneModel> SceneView<S> {
 impl<S: SceneModel> Render for SceneView<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let elapsed_ms = self.elapsed_ms();
+        let lets_move = crate::shared::backdrop::window_lets_move(window, cx);
+        let scene_ms = self.frame_ms(elapsed_ms, lets_move);
         // Until the block is laid out once, an empty frame (0 x 0).
         let (width, height) = self.size.get().unwrap_or((0., 0.));
-        let mut frame = self.scene.frame(
-            self.scene_ms(elapsed_ms),
-            width,
-            height,
-            window.scale_factor(),
-        );
+        let mut frame = self
+            .scene
+            .frame(scene_ms, width, height, window.scale_factor());
         let overlay = self.overlay_at(elapsed_ms);
         if let Some(shake) = overlay.and_then(|overlay| overlay.shake(elapsed_ms)) {
             shake.apply(&mut frame);
@@ -568,9 +594,7 @@ impl<S: SceneModel> Render for SceneView<S> {
         let alert_moves = overlay.is_some_and(|overlay| {
             matches!(overlay.state(elapsed_ms), State::Shaking | State::Revealing)
         });
-        if alert_moves
-            || (!cx.reduce_motion() && crate::shared::backdrop::window_lets_move(window, cx))
-        {
+        if alert_moves || (!cx.reduce_motion() && lets_move) {
             self.ask_refresh(window, cx);
         }
         scene
@@ -1000,6 +1024,25 @@ mod tests {
             assert_eq!(view.alert(), None);
             assert_eq!(view.scene_ms(3000.), 2770.);
             assert_eq!(view.scene_ms(4000.), 3770.);
+        });
+    }
+
+    #[gpui::test]
+    fn a_window_that_holds_motion_holds_the_scene_at_its_last_frame(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        let view = cx.new(|_| SceneView::<super::super::raphael::Raphael>::new());
+        view.update(cx, |view, _| {
+            assert_eq!(view.frame_ms(1000., true), 1000.);
+            // The window goes behind: redraws show the last frame drawn,
+            // however late they come.
+            assert_eq!(view.frame_ms(1016., false), 1000.);
+            assert_eq!(view.frame_ms(3500., false), 1000.);
+            assert_eq!(view.scene_ms(9000.), 1000.);
+            // In front again: on from that frame, no jump.
+            assert_eq!(view.frame_ms(10_000., true), 1000.);
+            assert_eq!(view.frame_ms(10_016., true), 1016.);
         });
     }
 

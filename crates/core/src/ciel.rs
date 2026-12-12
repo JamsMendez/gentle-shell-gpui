@@ -671,6 +671,46 @@ impl RaphaelPacer {
     }
 }
 
+/// A native scene's clock that stands still while its window holds motion
+/// (behind, without Animate in the background) and resumes from the same
+/// frame when motion runs again: the scene time is the time given less
+/// every stretch held. While held, any redraw shows the frame it held, so
+/// a scene that asks for no frames doesn't creep forward on the window's
+/// other redraws.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MotionClock {
+    /// Time held by the stretches before.
+    held: f64,
+    /// The time it holds at, while held.
+    held_at: Option<f64>,
+}
+
+impl MotionClock {
+    /// The scene time at `ms` (the caller's clock).
+    pub fn ms(&self, ms: f64) -> f64 {
+        self.held_at.unwrap_or(ms) - self.held
+    }
+
+    /// Whether it runs.
+    pub fn running(&self) -> bool {
+        self.held_at.is_none()
+    }
+
+    /// Hold at `ms` (the time of the frame to keep showing); already held,
+    /// it keeps the frame it holds.
+    pub fn hold(&mut self, ms: f64) {
+        self.held_at.get_or_insert(ms);
+    }
+
+    /// Run again from `ms` on, from the frame it held; running, nothing
+    /// changes.
+    pub fn run(&mut self, ms: f64) {
+        if let Some(at) = self.held_at.take() {
+            self.held += (ms - at).max(0.);
+        }
+    }
+}
+
 /// A run of a native frame's ops painted as one piece, in order: shapes
 /// (circles, polygons and lines) painted together, or one image stamp,
 /// painted on its own so its alpha can apply to the whole image (GPUI
@@ -2078,6 +2118,34 @@ mod tests {
             .map(|i| i as f64 * 1000. / hz + jitter(i))
             .filter(|&now| pacer.paint_at(now, fps))
             .collect()
+    }
+
+    #[test]
+    fn a_held_scene_clock_stands_still_and_resumes_from_the_same_frame() {
+        let mut clock = MotionClock::default();
+        assert!(clock.running());
+        assert_eq!(clock.ms(1000.), 1000., "running: the time given");
+        // Held at the last frame drawn (1000): any later redraw shows it.
+        clock.hold(1000.);
+        assert!(!clock.running());
+        assert_eq!(clock.ms(1500.), 1000.);
+        assert_eq!(clock.ms(4000.), 1000.);
+        // Held again: it keeps the frame it holds.
+        clock.hold(3000.);
+        assert_eq!(clock.ms(5000.), 1000.);
+        // Running again at 5000: on from 1000, no jump.
+        clock.run(5000.);
+        assert!(clock.running());
+        assert_eq!(clock.ms(5000.), 1000.);
+        assert_eq!(clock.ms(5016.), 1016.);
+        // Running already: nothing changes.
+        clock.run(6000.);
+        assert_eq!(clock.ms(6000.), 2000.);
+        // A second stretch adds to the first.
+        clock.hold(6000.);
+        assert_eq!(clock.ms(9000.), 2000.);
+        clock.run(9000.);
+        assert_eq!(clock.ms(9100.), 2100.);
     }
 
     #[test]
