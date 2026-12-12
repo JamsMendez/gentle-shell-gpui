@@ -55,13 +55,13 @@ pub fn test(alert: Alert) -> TestOutcome {
             block,
         };
     }
-    let Some(sound) = policy.sound(alert) else {
+    let Some(sound) = policy.playable_sound(alert) else {
         return TestOutcome::Blocked {
             file: policy.file,
             block: TestBlock::AlertOff,
         };
     };
-    match sound::test(sound.to_string()) {
+    match sound::test(sound) {
         Ok(()) => TestOutcome::Played,
         Err(sound::PlaybackError::Busy) => TestOutcome::Busy,
         Err(sound::PlaybackError::CacheUnavailable) => TestOutcome::CacheUnavailable,
@@ -116,14 +116,14 @@ pub fn fire(alert: Alert, window_active: bool, cx: &mut gpui_kit::App) {
     if !admitted {
         return;
     }
-    if let Some(sound) = policy.sound(alert) {
+    if let Some(sound) = policy.playable_sound(alert) {
         // With the Companion in the task panel its alerts queue, and a
         // notification's sound waits its turn behind them; elsewhere it is
         // skipped while another sound plays, as before.
         if crate::features::ciel::placement(cx) == gentle_core::ciel::Placement::Panel {
-            sound::play(sound.to_string());
+            sound::play(sound);
         } else {
-            sound::play_now(sound.to_string());
+            sound::play_now(sound);
         }
     }
     if !window_active {
