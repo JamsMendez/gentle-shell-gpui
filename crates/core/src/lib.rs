@@ -63,6 +63,7 @@ pub mod remote_tab_close;
 pub mod scenes;
 pub mod screen;
 pub mod scroll;
+pub mod session_name;
 pub mod session_stats;
 pub mod session_title;
 pub mod sessions;
