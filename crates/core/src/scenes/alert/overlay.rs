@@ -28,6 +28,11 @@
 //! The overlay is drawn after the mini edge fade (`main.js`), so no op is
 //! faded: the ops are built here directly in final pixels (zoom 1).
 //!
+//! Native: the overlay is laid out in the block's [`alert_band`], a tile
+//! bounded to the scene (a little wider) and centred across the block,
+//! not in the whole block, so a wide block (the task panel's) keeps a
+//! margin on both sides of the band.
+//!
 //! Paint order ([`Layout::paint_under_see_through`], then the see-through
 //! raster at [`SEE_THROUGH_ALPHA`] masked by [`Layout::letter_mask`], then
 //! [`Layout::paint_over_see_through`]): wash, rails, letter shadow, letters
@@ -297,6 +302,21 @@ impl Rect {
     }
 }
 
+/// How wide the alert band is next to the scene's own extent (its
+/// shorter side, the square every scene is drawn in): a quarter wider,
+/// so the band frames the scene with a margin on each side.
+pub const ALERT_BAND_WIDTH_FACTOR: f64 = 1.25;
+
+/// Where the alert band (wash, rails, title, frame and side modules)
+/// draws in a `width x height` block: the block's full height, as wide as
+/// [`ALERT_BAND_WIDTH_FACTOR`] times the block's shorter side but never
+/// wider than the block, centred across it. A block already narrower
+/// than that bound keeps the band edge to edge.
+pub fn alert_band(width: f64, height: f64) -> Rect {
+    let band_w = (width.min(height) * ALERT_BAND_WIDTH_FACTOR).min(width);
+    Rect::new((width - band_w) * 0.5, 0.0, band_w, height)
+}
+
 /// `sceneAlertTitleLimits` of the showing scene: the y the top and bottom
 /// letters stop short of.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -470,22 +490,27 @@ impl Overlay {
         }
     }
 
-    /// The overlay's geometry at `ms`, or `None` when nothing is drawn.
+    /// The overlay's geometry at `ms` in a `width x height` block, or
+    /// `None` when nothing is drawn: laid out in the block's
+    /// [`alert_band`] (its tile, reveal included) and placed there, in the
+    /// block's pixels.
     pub fn layout(&self, ms: f64, width: f64, height: f64, scene: AlertScene) -> Option<Layout> {
-        let (clip, alpha) = self.reveal(ms, width, height)?;
+        let band = alert_band(width, height);
+        let (clip, alpha) = self.reveal(ms, band.w, band.h)?;
         let theme = self.theme();
-        Some(Layout::new(
+        let layout = Layout::new(
             theme,
             self.counter(ms),
-            width,
-            height,
+            band.w,
+            band.h,
             scene.title_limits(width, height),
             clip,
             alpha,
             &glyphs::title(self.kind),
             glyphs::module_text,
             glyphs::MODULE_MIDDLE_Y,
-        ))
+        );
+        Some(layout.shifted(band.x))
     }
 
     /// The whole overlay at `ms` without the see-through layer; empty when
@@ -503,6 +528,7 @@ impl Overlay {
 /// The overlay's geometry for one frame, in final pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
+    /// The size of the band it is laid out in ([`alert_band`]).
     pub width: f64,
     pub height: f64,
     pub min_d: f64,
@@ -659,6 +685,24 @@ impl Layout {
             module_line_width: f64::max(1.0, min_d * 0.0018),
             module_text: text,
         }
+    }
+
+    /// The layout moved `dx` across (its band's place in the block).
+    fn shifted(mut self, dx: f64) -> Self {
+        if dx == 0.0 {
+            return self;
+        }
+        let rect = |r: &mut Rect| r.x += dx;
+        let polygon = |piece: &mut Vec<ScenePoint>| piece.iter_mut().for_each(|p| p.0 += dx);
+        rect(&mut self.frame);
+        rect(&mut self.clip);
+        self.rails.iter_mut().for_each(rect);
+        self.title_bands.iter_mut().for_each(rect);
+        self.wash.iter_mut().for_each(rect);
+        self.boxes.iter_mut().for_each(rect);
+        self.letters.iter_mut().for_each(polygon);
+        self.module_text.iter_mut().for_each(polygon);
+        self
     }
 
     /// The title letters as drawn (bands and reveal applied): the mask the
@@ -1464,6 +1508,60 @@ mod tests {
             ]
         );
         assert!(revealing.letter_mask().is_empty());
+    }
+
+    /// The horizontal extent of every point `frame` draws.
+    fn x_extent(frame: &Frame<()>) -> (f64, f64) {
+        let mut xs = Vec::new();
+        for op in &frame.ops {
+            if let Op::Polygons { polygons, .. } = op {
+                xs.extend(polygons.iter().flatten().map(|p| f64::from(p.x)));
+            }
+        }
+        let min = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (min, max)
+    }
+
+    #[test]
+    fn the_alert_band_is_bounded_to_the_scene_and_centred() {
+        // A wide block (the task panel beside the composer): a quarter
+        // wider than the 200 px scene, centred.
+        rect_close(alert_band(600.0, 200.0), 175.0, 0.0, 250.0, 200.0);
+        // Never wider than the block; a block narrower than the bound
+        // keeps the band edge to edge (the sidebars' square blocks).
+        rect_close(alert_band(240.0, 200.0), 0.0, 0.0, 240.0, 200.0);
+        rect_close(alert_band(200.0, 200.0), 0.0, 0.0, 200.0, 200.0);
+        rect_close(alert_band(200.0, 400.0), 0.0, 0.0, 200.0, 400.0);
+        rect_close(alert_band(0.0, 0.0), 0.0, 0.0, 0.0, 0.0);
+    }
+
+    #[test]
+    fn the_overlay_draws_only_inside_its_band_for_both_alerts() {
+        for kind in [AlertKind::Failed, AlertKind::Warning] {
+            let overlay = Overlay::new(kind, 0.0, 60_000.0);
+            // Shown (past the shake and the reveal).
+            let frame = overlay.frame::<()>(2000.0, 600.0, 200.0, AlertScene::Processing);
+            assert_eq!(
+                (frame.width, frame.height),
+                (600.0, 200.0),
+                "the block's size"
+            );
+            let (min, max) = x_extent(&frame);
+            assert!((min - 175.0).abs() < 1e-3, "{kind:?} starts at {min}");
+            assert!((max - 425.0).abs() < 1e-3, "{kind:?} ends at {max}");
+            let layout = overlay
+                .layout(2000.0, 600.0, 200.0, AlertScene::Processing)
+                .unwrap();
+            rect_close(layout.clip, 175.0, 0.0, 250.0, 200.0);
+            close(layout.frame.x, 175.0 + 250.0 * FRAME_X_FACTOR);
+            close(layout.frame.w, 250.0 * (1.0 - 2.0 * FRAME_X_FACTOR));
+            // The same alert in a block narrower than the bound: edge to
+            // edge, as before.
+            let narrow = overlay.frame::<()>(2000.0, 240.0, 200.0, AlertScene::Idle);
+            let (min, max) = x_extent(&narrow);
+            assert!(min.abs() < 1e-3 && (max - 240.0).abs() < 1e-3);
+        }
     }
 
     #[test]
