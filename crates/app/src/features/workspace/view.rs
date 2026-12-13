@@ -1097,13 +1097,7 @@ impl Workspace {
                 None => div().into_any_element(),
             },
             // No workspace yet: the explorer chooses the first one.
-            None if self.spaces.is_empty() => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_sm()
-                .text_color(ui::muted())
+            None if self.spaces.is_empty() => empty_surface(cx)
                 .child(language::text(cx, "workspace.empty.no_workspace"))
                 .child(
                     ActionButton::new("empty-open-folder")
@@ -1116,13 +1110,7 @@ impl Workspace {
                         })),
                 )
                 .into_any_element(),
-            None => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_sm()
-                .text_color(ui::muted())
+            None => empty_surface(cx)
                 .child(language::text(cx, "workspace.empty.no_agents"))
                 .child(
                     ActionButton::new("empty-new-tab")
@@ -1137,6 +1125,25 @@ impl Workspace {
                 .into_any_element(),
         }
     }
+}
+
+/// The body with no pane to show: the same panel surface a pane paints
+/// (fill, corners and edge), so a translucent window keeps its backdrop
+/// instead of showing the desktop through an empty workspace.
+fn empty_surface(cx: &App) -> Div {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .text_sm()
+        .text_color(ui::muted())
+        .when(!crate::shared::edge_to_edge::on(cx), |surface| {
+            surface.rounded_xl()
+        })
+        .bg(ui::panel())
+        .border_1()
+        .border_color(crate::shared::panel_borders::edge(cx))
 }
 
 /// Height of the title bar's pills, tabs and buttons.
