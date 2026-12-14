@@ -42,7 +42,7 @@ use crate::shared::ui;
 /// Font size and padding in px at 100 %; they follow the interface size.
 /// The line height is the user's (`ui::terminal_line_height`).
 const FONT_SIZE: f32 = 13.;
-const PADDING: f32 = 10.;
+const PADDING: f32 = 4.;
 
 pub(crate) const INITIAL_GRID: (u16, u16) = (24, 80);
 
@@ -93,6 +93,22 @@ impl EventListener for Listener {
 struct TermDims {
     columns: usize,
     lines: usize,
+}
+
+/// The grid that fits in `area` and the offset that centers it, so the
+/// space short of a whole cell splits between both sides instead of
+/// piling up on the right and bottom. Whole pixels keep glyphs sharp.
+fn grid_layout(area: Size<Pixels>, cell: Size<Pixels>) -> (TermDims, Point<Pixels>) {
+    let columns = ((area.width / cell.width).floor() as usize).max(2);
+    let lines = ((area.height / cell.height).floor() as usize).max(1);
+    let spare = |total: Pixels, cell: Pixels, count: usize| {
+        px((f32::from(total - cell * count as f32).max(0.) / 2.).floor())
+    };
+    let offset = point(
+        spare(area.width, cell.width, columns),
+        spare(area.height, cell.height, lines),
+    );
+    (TermDims { columns, lines }, offset)
 }
 
 impl Dimensions for TermDims {
@@ -1731,15 +1747,16 @@ impl Render for TerminalView {
 
         let grid = canvas(
             move |bounds, _window, _cx| {
-                let columns = ((bounds.size.width / cell.width).floor() as usize).max(2);
-                let lines = ((bounds.size.height / cell.height).floor() as usize).max(1);
+                let (dims, offset) = grid_layout(bounds.size, cell);
+                let origin = bounds.origin + offset;
                 let mut geometry = geometry.borrow_mut();
-                geometry.origin = bounds.origin;
+                geometry.origin = origin;
                 geometry.cell = cell;
-                let resized = geometry.dims.columns != columns || geometry.dims.lines != lines;
+                let resized =
+                    geometry.dims.columns != dims.columns || geometry.dims.lines != dims.lines;
                 let mut term = term.lock();
                 if resized {
-                    geometry.dims = TermDims { columns, lines };
+                    geometry.dims = dims;
                     term.resize(geometry.dims);
                     if let Some(pty) = &pty {
                         let _ = pty.send(Msg::Resize(geometry.window_size()));
@@ -1749,7 +1766,7 @@ impl Render for TerminalView {
                     let size = geometry.window_size();
                     let _ = connection.resize(size.num_lines, size.num_cols);
                 }
-                build_frame(&term, bounds.origin, metrics, focused)
+                build_frame(&term, origin, metrics, focused)
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -1865,7 +1882,9 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CellMetrics, Geometry, Listener, TermDims, build_frame, same_advance};
+    use super::{
+        CellMetrics, Geometry, Listener, TermDims, build_frame, grid_layout, same_advance,
+    };
     use alacritty_terminal::index::Side;
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
@@ -2305,6 +2324,22 @@ mod tests {
         assert!(same_advance(px(8.4), &[px(8.401), px(8.399), px(8.4)]));
         assert!(!same_advance(px(9.), &[px(3.), px(11.), px(3.5)]));
         assert!(!same_advance(px(8.4), &[px(8.4), px(9.), px(8.4)]));
+    }
+
+    #[test]
+    fn the_grid_centers_its_leftover_space() {
+        // 85 px fit 10 cells of 8 px; the 5 px left split 2 + 3.
+        let (dims, offset) = grid_layout(size(px(85.), px(40.)), size(px(8.), px(17.)));
+        assert_eq!((dims.columns, dims.lines), (10, 2));
+        assert_eq!(offset, point(px(2.), px(3.)));
+        // An exact fit leaves no offset.
+        let (dims, offset) = grid_layout(size(px(80.), px(34.)), size(px(8.), px(17.)));
+        assert_eq!((dims.columns, dims.lines), (10, 2));
+        assert_eq!(offset, point(px(0.), px(0.)));
+        // Too small: the minimum grid stays anchored at the origin.
+        let (dims, offset) = grid_layout(size(px(5.), px(5.)), size(px(8.), px(17.)));
+        assert_eq!((dims.columns, dims.lines), (2, 1));
+        assert_eq!(offset, point(px(0.), px(0.)));
     }
 
     #[test]
