@@ -96,6 +96,8 @@ pub(crate) fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
         entry(p, "space", TogglePaneMode),
         // The focused terminal's vi (copy) mode; nothing elsewhere.
         entry(p, "y", crate::features::terminal::ToggleViMode),
+        // The focused agent's code blocks, from the newest; again to stop.
+        entry(p, "e", session::BrowseCodeBlocks),
     ]
 }
 
@@ -651,6 +653,15 @@ crate::app::shortcuts::define_shortcuts! {
     // handler keeps the keys for any other focus). Clear of the ctrl-space
     // leader: shift makes it another chord.
     ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
+    // While browsing an agent's code blocks (the leader then `e`): the
+    // labelled key last, so hints show it before its alternatives.
+    ("Agents", "", "k", session::PrevCodeBlock, Some(session::CODE_NAV)),
+    ("Agents", "Previous code block", "up", session::PrevCodeBlock, Some(session::CODE_NAV)),
+    ("Agents", "", "j", session::NextCodeBlock, Some(session::CODE_NAV)),
+    ("Agents", "Next code block", "down", session::NextCodeBlock, Some(session::CODE_NAV)),
+    ("Agents", "", "y", session::CopyCodeBlock, Some(session::CODE_NAV)),
+    ("Agents", "", "c", session::CopyCodeBlock, Some(session::CODE_NAV)),
+    ("Agents", "Copy code block", "enter", session::CopyCodeBlock, Some(session::CODE_NAV)),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
@@ -1311,6 +1322,7 @@ mod tests {
             "h", "j", "k", "l", "z", "v", "s", "x", "u", "c", "t", "shift-c", "shift-a", "shift-t",
             "n", "p", "1", "2", "3", "4", "5", "6", "7", "8", "9", "i", "f", "g", "b", "shift-b",
             "w", ":", "shift-;", "shift-w", "]", "[", "}", "shift-]", "{", "shift-[", "space", "y",
+            "e",
         ]
         .into_iter()
         .map(|key| format!("{DEFAULT_LEADER} {key}"))
