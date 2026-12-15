@@ -2223,9 +2223,10 @@ impl Render for TerminalView {
         let mode = self.term.lock().mode();
         let alt_screen = mode.contains(Mode::ALT_SCREEN);
         let vi_on = mode.contains(Mode::VI);
+        let view_id = cx.entity_id();
 
         let grid = canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, window, _cx| {
                 let (columns, lines, offset) = grid_layout(bounds.size, cell);
                 let origin = bounds.origin + offset;
                 let mut geometry = geometry.borrow_mut();
@@ -2233,6 +2234,12 @@ impl Render for TerminalView {
                 geometry.cell = cell;
                 let resized = geometry.columns != columns || geometry.lines != lines;
                 let mut term = term.lock();
+                // The program may switch screens after render read the mode;
+                // render again so the key context matches what is drawn.
+                // Notifying during prepaint is ignored, so wait for the next frame.
+                if term.mode().contains(Mode::ALT_SCREEN) != alt_screen {
+                    window.on_next_frame(move |_, cx| cx.notify(view_id));
+                }
                 if resized {
                     geometry.columns = columns;
                     geometry.lines = lines;
