@@ -1454,27 +1454,27 @@ impl TerminalView {
         }
         self.scroll_accum -= lines as f32 * line_height;
         let mode = self.term.lock().mode();
-        // Vi mode reads the history: the wheel always scrolls it.
-        if mode.contains(Mode::VI) {
-            self.term.lock().scroll_display(Scroll::Delta(lines));
-            cx.notify();
-        } else if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            let button = if lines > 0 { 64 } else { 65 };
-            let report = format!("\x1b[<{button};{};{}M", col + 1, row + 1);
-            self.write(report.repeat(lines.unsigned_abs() as usize).into_bytes());
-        } else if mode.contains(Mode::ALT_SCREEN | Mode::ALTERNATE_SCROLL) {
-            let app_cursor = mode.contains(Mode::APP_CURSOR);
-            let arrow = match (lines > 0, app_cursor) {
-                (true, true) => "\x1bOA",
-                (true, false) => "\x1b[A",
-                (false, true) => "\x1bOB",
-                (false, false) => "\x1b[B",
-            };
-            self.write(arrow.repeat(lines.unsigned_abs() as usize).into_bytes());
-        } else {
-            self.term.lock().scroll_display(Scroll::Delta(lines));
-            cx.notify();
+        match wheel_for(mode) {
+            Wheel::MouseReport => {
+                let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+                let button = if lines > 0 { 64 } else { 65 };
+                let report = format!("\x1b[<{button};{};{}M", col + 1, row + 1);
+                self.write(report.repeat(lines.unsigned_abs() as usize).into_bytes());
+            }
+            Wheel::Arrows => {
+                let app_cursor = mode.contains(Mode::APP_CURSOR);
+                let arrow = match (lines > 0, app_cursor) {
+                    (true, true) => "\x1bOA",
+                    (true, false) => "\x1b[A",
+                    (false, true) => "\x1bOB",
+                    (false, false) => "\x1b[B",
+                };
+                self.write(arrow.repeat(lines.unsigned_abs() as usize).into_bytes());
+            }
+            Wheel::History => {
+                self.term.lock().scroll_display(Scroll::Delta(lines));
+                cx.notify();
+            }
         }
     }
 
@@ -1749,6 +1749,31 @@ struct ShapePaint {
     cell: Size<Pixels>,
     at: Point<Pixels>,
     color: Hsla,
+}
+
+/// What a turn of the wheel does in a terminal.
+#[derive(Debug, PartialEq)]
+enum Wheel {
+    /// Scroll the pane's history.
+    History,
+    /// Report the wheel to the program, which asked for SGR mouse reports.
+    MouseReport,
+    /// Send the full-screen program arrow keys (alternate scroll).
+    Arrows,
+}
+
+/// The wheel's effect under `mode`: vi mode reads the history, so there it
+/// always scrolls it, even over a program that asked for the mouse.
+fn wheel_for(mode: Mode) -> Wheel {
+    if mode.contains(Mode::VI) {
+        Wheel::History
+    } else if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
+        Wheel::MouseReport
+    } else if mode.contains(Mode::ALT_SCREEN | Mode::ALTERNATE_SCROLL) {
+        Wheel::Arrows
+    } else {
+        Wheel::History
+    }
 }
 
 /// The cursor to paint, on the grid's rows: the shell's, or in vi mode vi
@@ -2352,8 +2377,8 @@ mod tests {
     use super::paste::as_png;
     use super::{
         BACKSLASH, CellMetrics, DEFAULT_CURSOR, DecodedImage, Frame, Geometry, ImageLayer,
-        ImageStore, Listener, PastedImage, SCROLLBACK_LINES, build_frame, grid_layout, path_spans,
-        render_image, same_advance, windows_argv,
+        ImageStore, Listener, PastedImage, SCROLLBACK_LINES, Wheel, build_frame, grid_cursor,
+        grid_layout, path_spans, render_image, same_advance, wheel_for, windows_argv,
     };
     use crate::features::files::FileDrag;
     use gpui_kit::component::h_flex;
@@ -2368,7 +2393,7 @@ mod tests {
     use rio_vt::corcovado::channel;
     use rio_vt::crosswords::grid::Scroll;
     use rio_vt::crosswords::pos::Side;
-    use rio_vt::crosswords::{Crosswords, CrosswordsSize};
+    use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
     use rio_vt::event::{RioEvent, WindowId};
     use rio_vt::performer::handler::Processor;
 
@@ -3399,7 +3424,7 @@ mod tests {
         );
     }
 
-    fn term_with(bytes: &[u8]) -> Crosswords<Listener> {
+    pub(super) fn term_with(bytes: &[u8]) -> Crosswords<Listener> {
         term_with_events(bytes).0
     }
 
@@ -3764,6 +3789,56 @@ mod tests {
         let (columns, lines, offset) = grid_layout(size(px(5.), px(5.)), size(px(8.), px(17.)));
         assert_eq!((columns, lines), (2, 1));
         assert_eq!(offset, point(px(0.), px(0.)));
+    }
+
+    /// In vi mode the cursor is painted on the grid row it is on, as a
+    /// block, also with the view scrolled back (the engine reports it on the
+    /// viewport's rows, off by the scroll).
+    #[test]
+    fn the_vi_cursor_stays_on_its_grid_row_when_scrolled() {
+        let mut term = term_with(&b"l\r\n".repeat(12));
+        term.toggle_vi_mode();
+        term.scroll_display(Scroll::Delta(3));
+        assert_eq!(term.display_offset(), 3);
+        let vi = term.vi_mode_cursor.pos;
+        let painted = grid_cursor(&term);
+        assert_eq!(painted.pos, vi);
+        assert_eq!(painted.content, CursorShape::Block);
+        assert_eq!(term.cursor().pos.row.0, vi.row.0 + 3);
+    }
+
+    /// On the right half of a wide character the vi cursor paints the
+    /// whole character, from its left half.
+    #[test]
+    fn the_vi_cursor_on_a_wide_spacer_paints_the_wide_cell() {
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+        let mut term = term_with("界".as_bytes());
+        term.toggle_vi_mode();
+        term.vi_goto_pos(Pos::new(Line(0), Column(1)));
+        assert_eq!(grid_cursor(&term).pos, Pos::new(Line(0), Column(0)));
+    }
+
+    /// Outside vi mode the painted cursor is the shell's, unchanged.
+    #[test]
+    fn without_vi_mode_the_painted_cursor_is_the_shells() {
+        let term = term_with(b"$ ");
+        let painted = grid_cursor(&term);
+        assert_eq!(painted.pos, term.cursor().pos);
+        assert_eq!(painted.content, term.cursor().content);
+    }
+
+    /// The wheel scrolls the history in vi mode, even over a program that
+    /// asked for mouse reports or alternate scroll; otherwise those keep
+    /// getting it.
+    #[test]
+    fn the_wheel_scrolls_the_history_in_vi_mode() {
+        let sgr = Mode::MOUSE_REPORT_CLICK | Mode::SGR_MOUSE;
+        let alt = Mode::ALT_SCREEN | Mode::ALTERNATE_SCROLL;
+        assert_eq!(wheel_for(Mode::VI | sgr), Wheel::History);
+        assert_eq!(wheel_for(Mode::VI | alt), Wheel::History);
+        assert_eq!(wheel_for(sgr), Wheel::MouseReport);
+        assert_eq!(wheel_for(alt), Wheel::Arrows);
+        assert_eq!(wheel_for(Mode::empty()), Wheel::History);
     }
 
     #[test]

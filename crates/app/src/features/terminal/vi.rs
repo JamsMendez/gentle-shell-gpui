@@ -120,49 +120,8 @@ impl TerminalView {
         term.scroll_display(Scroll::Bottom);
     }
 
-    /// Move the vi cursor, scrolling the view so it stays in sight (a
-    /// motion alone never scrolls).
     fn vi_move(&mut self, motion: Motion, count: usize) {
-        let mut term = self.term.lock();
-        let count = count.clamp(1, i32::MAX as usize) as i32;
-        let half = (term.screen_lines() as i32 / 2).max(1);
-        let whole = (term.screen_lines() as i32).max(1);
-        let page = match motion {
-            Motion::HalfPageUp => Some(half),
-            Motion::HalfPageDown => Some(-half),
-            Motion::PageUp => Some(whole),
-            Motion::PageDown => Some(-whole),
-            _ => None,
-        };
-        if let Some(lines) = page {
-            let lines = lines.saturating_mul(count);
-            let cursor = term.vi_mode_cursor.scroll(&*term, lines);
-            term.scroll_display(Scroll::Delta(lines));
-            term.vi_goto_pos(cursor.pos);
-            return;
-        }
-        let jump = match motion {
-            Motion::Top => Some(GridPoint::new(term.topmost_line(), Column(0))),
-            Motion::Bottom => Some(GridPoint::new(last_line(&term), Column(0))),
-            _ => None,
-        };
-        if let Some(point) = jump {
-            term.vi_goto_pos(point);
-            return;
-        }
-        let Some((motion, repeats)) = vi_motion(motion) else {
-            return;
-        };
-        let repeats = if repeats { count } else { 1 };
-        for _ in 0..repeats {
-            let before = term.vi_mode_cursor.pos;
-            term.vi_motion(motion);
-            if term.vi_mode_cursor.pos == before {
-                break;
-            }
-        }
-        let point = term.vi_mode_cursor.pos;
-        term.scroll_to_pos(point);
+        move_cursor(&mut self.term.lock(), motion, count);
     }
 
     /// `v`, `V`, Ctrl+V: start a selection of that kind at the vi cursor,
@@ -214,21 +173,7 @@ impl TerminalView {
     /// expression, or its plain text when it isn't one) from the cursor,
     /// wrapping around; nothing found leaves it and says so.
     fn vi_search(&mut self, query: &str, direction: Direction) {
-        let regex = RegexSearch::new(query).or_else(|_| RegexSearch::new(&regex::escape(query)));
-        let Ok(mut regex) = regex else {
-            self.vi_no_match = true;
-            return;
-        };
-        let mut term = self.term.lock();
-        let cursor = term.vi_mode_cursor.pos;
-        let (origin, way) = match direction {
-            Direction::Forward => (cursor.add(&*term, Boundary::None, 1), Way::Right),
-            Direction::Backward => (cursor.sub(&*term, Boundary::None, 1), Way::Left),
-        };
-        match term.search_next(&mut regex, origin, way, Side::Left, None) {
-            Some(found) => term.vi_goto_pos(*found.start()),
-            None => self.vi_no_match = true,
-        }
+        self.vi_no_match = !search(&mut self.term.lock(), query, direction);
     }
 
     /// The VI badge at the pane's bottom left, with the open search prompt
@@ -259,6 +204,73 @@ impl TerminalView {
         } else {
             badge
         }
+    }
+}
+
+/// Move the vi cursor, scrolling the view so it stays in sight (a motion
+/// alone never scrolls).
+fn move_cursor(term: &mut Crosswords<Listener>, motion: Motion, count: usize) {
+    let count = count.clamp(1, i32::MAX as usize) as i32;
+    let half = (term.screen_lines() as i32 / 2).max(1);
+    let whole = (term.screen_lines() as i32).max(1);
+    let page = match motion {
+        Motion::HalfPageUp => Some(half),
+        Motion::HalfPageDown => Some(-half),
+        Motion::PageUp => Some(whole),
+        Motion::PageDown => Some(-whole),
+        _ => None,
+    };
+    if let Some(lines) = page {
+        let lines = lines.saturating_mul(count);
+        let cursor = term.vi_mode_cursor.scroll(&*term, lines);
+        term.scroll_display(Scroll::Delta(lines));
+        term.vi_goto_pos(cursor.pos);
+        return;
+    }
+    let jump = match motion {
+        Motion::Top => Some(GridPoint::new(term.topmost_line(), Column(0))),
+        Motion::Bottom => Some(GridPoint::new(last_line(term), Column(0))),
+        _ => None,
+    };
+    if let Some(point) = jump {
+        term.vi_goto_pos(point);
+        return;
+    }
+    let Some((motion, repeats)) = vi_motion(motion) else {
+        return;
+    };
+    let repeats = if repeats { count } else { 1 };
+    for _ in 0..repeats {
+        let before = term.vi_mode_cursor.pos;
+        term.vi_motion(motion);
+        if term.vi_mode_cursor.pos == before {
+            break;
+        }
+    }
+    let point = term.vi_mode_cursor.pos;
+    term.scroll_to_pos(point);
+}
+
+/// Move the vi cursor to the next match of `query` (a regular expression, or
+/// its plain text when it isn't one) from the cursor, wrapping around and
+/// scrolling the view to it; whether one was found (nothing found leaves the
+/// cursor where it was).
+fn search(term: &mut Crosswords<Listener>, query: &str, direction: Direction) -> bool {
+    let regex = RegexSearch::new(query).or_else(|_| RegexSearch::new(&regex::escape(query)));
+    let Ok(mut regex) = regex else {
+        return false;
+    };
+    let cursor = term.vi_mode_cursor.pos;
+    let (origin, way) = match direction {
+        Direction::Forward => (cursor.add(&*term, Boundary::None, 1), Way::Right),
+        Direction::Backward => (cursor.sub(&*term, Boundary::None, 1), Way::Left),
+    };
+    match term.search_next(&mut regex, origin, way, Side::Left, None) {
+        Some(found) => {
+            term.vi_goto_pos(*found.start());
+            true
+        }
+        None => false,
     }
 }
 
@@ -486,6 +498,19 @@ mod tests {
         assert_eq!(written(), b"");
     }
 
+    /// A path dropped on the pane in vi mode is not typed into the shell:
+    /// every write of the user's goes through the same gate as the keys.
+    #[gpui::test]
+    fn a_drop_in_vi_mode_never_reaches_the_shell(cx: &mut TestAppContext) {
+        let (view, mut cx) = terminal(cx);
+        cx.dispatch_action(keys::ToggleViMode);
+        let paths = [std::env::temp_dir().join("dropped.txt")];
+        cx.update(|window, cx| view.update(cx, |view, cx| view.drop_paths(&paths, window, cx)));
+        cx.run_until_parked();
+        assert!(vi_on(&view, &mut cx));
+        assert_eq!(written(), b"", "a drop in vi mode reached the shell");
+    }
+
     /// With vi mode off a typed key still reaches the shell and Ctrl+C
     /// still interrupts.
     #[gpui::test]
@@ -493,5 +518,81 @@ mod tests {
         let (_view, mut cx) = terminal(cx);
         cx.simulate_keystrokes("a ctrl-c");
         assert_eq!(written(), b"a\x03");
+    }
+}
+
+/// Vi mode on the engine alone, so it runs on every system: a terminal of
+/// 20 x 4 cells whose history holds `l0` to `l8` above `l9`, `l10`, `l11`
+/// and the shell's cursor on the last screen line.
+#[cfg(test)]
+mod engine_tests {
+    use gentle_core::terminal_vi::{Direction, Motion};
+    use rio_vt::crosswords::Crosswords;
+    use rio_vt::crosswords::pos::{Column, Line, Pos};
+
+    use super::super::Listener;
+    use super::super::tests::term_with;
+    use super::{move_cursor, search};
+
+    fn history() -> Crosswords<Listener> {
+        let text: String = (0..12).map(|n| format!("l{n}\r\n")).collect();
+        let mut term = term_with(text.as_bytes());
+        term.toggle_vi_mode();
+        term
+    }
+
+    /// Where the vi cursor is, and how far the view is scrolled back.
+    fn at(term: &Crosswords<Listener>) -> (Pos, usize) {
+        (term.vi_mode_cursor.pos, term.display_offset())
+    }
+
+    fn pos(row: i32, col: usize) -> Pos {
+        Pos::new(Line(row), Column(col))
+    }
+
+    /// `gg` goes to the history's first line and scrolls the view to it;
+    /// `G` comes back to the shell's line and the live screen.
+    #[test]
+    fn top_and_bottom_scroll_the_view_with_the_cursor() {
+        let mut term = history();
+        assert_eq!(at(&term), (pos(3, 0), 0));
+        move_cursor(&mut term, Motion::Top, 1);
+        assert_eq!(at(&term), (pos(-9, 0), 9));
+        move_cursor(&mut term, Motion::Bottom, 1);
+        assert_eq!(at(&term), (pos(3, 0), 0));
+    }
+
+    /// Pages move the view and the cursor together, a count multiplies
+    /// them, and neither goes past the history's ends.
+    #[test]
+    fn pages_move_the_view_and_the_cursor_and_stop_at_the_ends() {
+        let mut term = history();
+        move_cursor(&mut term, Motion::PageUp, 1);
+        assert_eq!(at(&term), (pos(-1, 0), 4));
+        move_cursor(&mut term, Motion::PageUp, 3);
+        assert_eq!(at(&term), (pos(-9, 0), 9));
+        move_cursor(&mut term, Motion::HalfPageDown, 1);
+        assert_eq!(at(&term), (pos(-7, 0), 7));
+        move_cursor(&mut term, Motion::PageDown, 5);
+        assert_eq!(at(&term).1, 0);
+        assert_eq!(term.vi_mode_cursor.pos.row, Line(3));
+    }
+
+    /// A match up in the history scrolls the view to it; a search wraps
+    /// past the end; nothing found leaves the cursor and the view.
+    #[test]
+    fn search_reaches_into_the_history_and_wraps() {
+        let mut term = history();
+        assert!(search(&mut term, "l3", Direction::Backward));
+        assert_eq!(at(&term), (pos(-6, 0), 6));
+        // `l1` is on `l10`, `l11`, then (wrapping) on `l1` itself.
+        assert!(search(&mut term, "l1", Direction::Forward));
+        assert_eq!(term.vi_mode_cursor.pos, pos(1, 0));
+        assert!(search(&mut term, "l1", Direction::Forward));
+        assert_eq!(term.vi_mode_cursor.pos, pos(2, 0));
+        assert!(search(&mut term, "l1", Direction::Forward));
+        assert_eq!(at(&term), (pos(-8, 0), 8));
+        assert!(!search(&mut term, "zzz", Direction::Forward));
+        assert_eq!(at(&term), (pos(-8, 0), 8));
     }
 }
