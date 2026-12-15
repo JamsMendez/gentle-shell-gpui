@@ -12,6 +12,12 @@ mod sent;
 pub use segmentation::{MarkdownPlan, MarkdownSegment, SegmentKind, segment_source};
 pub use sent::{literal_html, sent_message, trim_folded};
 
+/// Whether `text` may hold a Mermaid block: a cheap check, so most messages
+/// skip looking for them.
+pub fn has_mermaid(text: &str) -> bool {
+    text.contains("```mermaid") || text.contains("~~~mermaid")
+}
+
 /// A fenced ` ```mermaid ` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MermaidBlock {
