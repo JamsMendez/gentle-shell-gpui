@@ -9,6 +9,7 @@ mod colors;
 mod images;
 mod keys;
 mod paste;
+mod vi;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, ToggleViMode, shortcut_catalog};
 
@@ -42,7 +43,7 @@ use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, OverlayViewport};
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
-use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
+use rio_vt::crosswords::pos::{Column, CursorState, Line, Pos, Side};
 use rio_vt::crosswords::square::{Square, Wide};
 use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
@@ -200,6 +201,8 @@ type LocalShell = fn() -> (String, Vec<String>);
 #[cfg(test)]
 thread_local! {
     pub(crate) static SHELL_CWD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: every byte this thread's panes sent their shells.
+    pub(crate) static WRITTEN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 enum Launch {
@@ -269,6 +272,10 @@ pub struct TerminalView {
     close_hints: u64,
     /// The shell's output repaints at most ~30 times a second.
     stream_pace: ui::StreamPace,
+    /// Vi mode's keys typed so far (a count, `g`, the search prompt).
+    vi_keys: gentle_core::terminal_vi::ViKeys,
+    /// The last vi search found nothing: the badge says so.
+    vi_no_match: bool,
     /// The shell reads sh syntax, so a dropped path is escaped for it:
     /// everywhere but this Windows computer's own shell (cmd). A backend's
     /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
@@ -674,6 +681,8 @@ impl TerminalView {
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
             stream_pace: Default::default(),
+            vi_keys: Default::default(),
+            vi_no_match: false,
             posix_shell,
             local_shell,
         }
@@ -994,6 +1003,8 @@ impl TerminalView {
         if bytes.is_empty() {
             return;
         }
+        #[cfg(test)]
+        WRITTEN.with(|written| written.borrow_mut().extend_from_slice(&bytes));
         if let Some(pty) = &self.pty {
             let _ = pty.send(Msg::Input(bytes));
         } else if let Some(connection) = self
@@ -1037,8 +1048,9 @@ impl TerminalView {
     }
 
     /// User input: jump back to the live screen, drop the selection, send.
+    /// Nothing reaches the shell while vi mode is on.
     fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if self.exited {
+        if self.exited || self.vi_active() {
             return;
         }
         {
@@ -1122,6 +1134,9 @@ impl TerminalView {
     /// picture.
     fn paste(&mut self, _: &keys::Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
+        if self.vi_active() {
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -1297,6 +1312,12 @@ impl TerminalView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        // Vi mode takes every key: none reaches the shell, Ctrl+C included.
+        if self.marked.is_none() && self.vi_active() {
+            self.vi_key_down(ks, cx);
+            cx.stop_propagation();
+            return;
+        }
         let interrupt = self.marked.is_none() && keys::is_interrupt(ks);
         if !interrupt {
             self.drop_first_interrupt(cx);
@@ -1433,7 +1454,11 @@ impl TerminalView {
         }
         self.scroll_accum -= lines as f32 * line_height;
         let mode = self.term.lock().mode();
-        if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
+        // Vi mode reads the history: the wheel always scrolls it.
+        if mode.contains(Mode::VI) {
+            self.term.lock().scroll_display(Scroll::Delta(lines));
+            cx.notify();
+        } else if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
             let button = if lines > 0 { 64 } else { 65 };
             let report = format!("\x1b[<{button};{};{}M", col + 1, row + 1);
@@ -1457,7 +1482,7 @@ impl TerminalView {
     fn cursor_bounds(&self) -> Bounds<Pixels> {
         let geometry = self.geometry.borrow();
         let term = self.term.lock();
-        let point = term.cursor().pos;
+        let point = grid_cursor(&term).pos;
         let row = point.row.0 + term.display_offset() as i32;
         let origin = geometry.origin
             + gpui_kit::point(
@@ -1469,6 +1494,12 @@ impl TerminalView {
 }
 
 impl EntityInputHandler for TerminalView {
+    /// Vi mode reads keys, not text: printable keys skip the input method
+    /// and reach `on_key_down`.
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        !self.vi_active()
+    }
+
     fn text_for_range(
         &mut self,
         _: Range<usize>,
@@ -1720,6 +1751,23 @@ struct ShapePaint {
     color: Hsla,
 }
 
+/// The cursor to paint, on the grid's rows: the shell's, or in vi mode vi
+/// mode's as a block. The engine reports vi mode's on the viewport's rows
+/// instead, which puts it off by the scroll once the view leaves the bottom.
+fn grid_cursor(term: &Crosswords<Listener>) -> CursorState {
+    if !term.mode().contains(Mode::VI) {
+        return term.cursor();
+    }
+    let mut pos = term.vi_mode_cursor.pos;
+    if matches!(term.grid[pos].wide(), Wide::Spacer) && pos.col.0 > 0 {
+        pos.col -= 1;
+    }
+    CursorState {
+        pos,
+        content: CursorShape::Block,
+    }
+}
+
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
@@ -1747,7 +1795,7 @@ fn build_frame(
     term.damage_event_in_flight = false;
     let offset = term.display_offset() as i32;
     let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
-    let cursor = term.cursor();
+    let cursor = grid_cursor(term);
     let cursor_visible = cursor.content != CursorShape::Hidden;
     let solid_cursor = focused && cursor_visible && cursor.content == CursorShape::Block;
     let selection_bg = {
@@ -2209,6 +2257,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_keystroke))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::toggle_vi_mode))
+            .on_action(cx.listener(Self::vi_escape))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx);
             }))
@@ -2261,6 +2311,7 @@ impl Render for TerminalView {
                         )),
                 )
             })
+            .when(vi_on, |this| this.child(self.vi_badge(cx)))
             .when(self.double_interrupt.armed().is_some(), |this| {
                 // In the interface's font: the terminal's draws ⌃ as ^.
                 this.child(
