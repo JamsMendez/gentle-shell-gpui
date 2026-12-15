@@ -815,6 +815,104 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
+/// A fenced block an answer shows as its own code card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeCard {
+    /// The item, its text block and the fence's byte offset in that text:
+    /// the key the view draws the card under.
+    pub key: (usize, usize, usize),
+    /// The fenced source in the text block, fences included.
+    pub range: std::ops::Range<usize>,
+}
+
+/// The code cards item `ix` shows, in order: the top-level fenced blocks of a
+/// finished answer's text. An answer still streaming has none, nor does a
+/// text holding a Mermaid diagram (it is drawn as a whole).
+pub fn item_code_cards(ix: usize, item: &Item) -> Vec<CodeCard> {
+    use crate::markdown::{MarkdownPlan, SegmentKind, has_mermaid, segment_source};
+    let Item::Assistant {
+        blocks,
+        streaming: false,
+        ..
+    } = item
+    else {
+        return Vec::new();
+    };
+    let mut cards = Vec::new();
+    for (block, text) in blocks.iter().enumerate() {
+        let Block::Text(text) = text else { continue };
+        if has_mermaid(text) {
+            continue;
+        }
+        let MarkdownPlan::Segmented(segments) = segment_source(text) else {
+            continue;
+        };
+        cards.extend(
+            segments
+                .into_iter()
+                .filter(|segment| segment.kind == SegmentKind::Code)
+                .map(|segment| CodeCard {
+                    key: (ix, block, segment.range.start),
+                    range: segment.range,
+                }),
+        );
+    }
+    cards
+}
+
+/// Every code card in the conversation, in reading order.
+pub fn code_cards(items: &[Item]) -> Vec<CodeCard> {
+    items
+        .iter()
+        .enumerate()
+        .flat_map(|(ix, item)| item_code_cards(ix, item))
+        .collect()
+}
+
+/// The newest code card, where browsing them from the keyboard starts.
+pub fn last_code_card(items: &[Item]) -> Option<CodeCard> {
+    items
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(ix, item)| item_code_cards(ix, item).pop())
+}
+
+/// The card after (`forward`) or before the one at `from`, reading only the
+/// items it has to; `None` past either end of the conversation.
+pub fn adjacent_code_card(
+    items: &[Item],
+    from: (usize, usize, usize),
+    forward: bool,
+) -> Option<CodeCard> {
+    let (ix, ..) = from;
+    let own = items
+        .get(ix)
+        .map(|item| item_code_cards(ix, item))
+        .unwrap_or_default();
+    if forward {
+        own.into_iter().find(|card| card.key > from).or_else(|| {
+            items
+                .iter()
+                .enumerate()
+                .skip(ix + 1)
+                .find_map(|(ix, item)| item_code_cards(ix, item).into_iter().next())
+        })
+    } else {
+        own.into_iter()
+            .rev()
+            .find(|card| card.key < from)
+            .or_else(|| {
+                items
+                    .iter()
+                    .enumerate()
+                    .take(ix.min(items.len()))
+                    .rev()
+                    .find_map(|(ix, item)| item_code_cards(ix, item).pop())
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

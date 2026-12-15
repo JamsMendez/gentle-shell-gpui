@@ -1766,6 +1766,70 @@ fn code_cards_fold_independently_and_remeasure_row(cx: &mut TestAppContext) {
     assert!(collapsed < after, "row height: {after:?} -> {collapsed:?}");
 }
 
+/// The leader then `e` puts the keyboard on the newest code card; ↑ moves
+/// to the one before (and stays on the first), Enter copies its code and
+/// keeps browsing, and Esc gives the keyboard back to the composer.
+#[gpui::test]
+fn code_cards_are_browsed_and_copied_from_the_keyboard(cx: &mut TestAppContext) {
+    use super::{Abort, BrowseCodeBlocks, CODE_NAV, CONTEXT, CopyCodeBlock, PrevCodeBlock};
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{Focusable as _, KeyBinding};
+    // With the app's root: copying says so in a toast.
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-space e", BrowseCodeBlocks, None),
+            KeyBinding::new("up", PrevCodeBlock, Some(CODE_NAV)),
+            KeyBinding::new("enter", CopyCodeBlock, Some(CODE_NAV)),
+            KeyBinding::new("escape", Abort, Some(CONTEXT)),
+        ])
+    });
+    let text = "```rust\nfn first() {}\n```\n\nThen:\n\n```text\nsecond\n```".to_string();
+    let second = text.rfind("```text").unwrap();
+    view.update_in(cx, |view, window, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(text)],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        view.focus_composer(window, cx);
+        cx.notify();
+    });
+    assert!(!drawn(cx, "answer-code-nav-hints"));
+    let browsed = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.code_nav)
+    };
+
+    cx.simulate_keystrokes("ctrl-space e");
+    assert_eq!(browsed(&view, cx), Some((0, 0, second)));
+    assert!(drawn(cx, "answer-code-nav-hints"));
+    cx.simulate_keystrokes("up");
+    assert_eq!(browsed(&view, cx), Some((0, 0, 0)));
+    cx.simulate_keystrokes("up");
+    assert_eq!(browsed(&view, cx), Some((0, 0, 0)), "the first card stays");
+    assert_eq!(warnings(cx), 0);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(warnings(cx), 1, "copying says so");
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap();
+    assert_eq!(copied.trim_end(), "fn first() {}");
+    assert_eq!(
+        browsed(&view, cx),
+        Some((0, 0, 0)),
+        "copying keeps browsing"
+    );
+
+    cx.simulate_keystrokes("escape");
+    assert_eq!(browsed(&view, cx), None);
+    assert!(!drawn(cx, "answer-code-nav-hints"));
+    cx.update(|window, cx| {
+        let composer = view.read(cx).composer().read(cx).focus_handle(cx);
+        assert!(composer.is_focused(window), "Esc goes back to the prompt");
+    });
+}
+
 #[gpui::test]
 fn tilde_code_card_with_backtick_in_language_keeps_code_selectable(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Block, Item};

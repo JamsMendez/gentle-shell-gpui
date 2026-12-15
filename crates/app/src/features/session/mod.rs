@@ -21,6 +21,7 @@ mod agents_dock;
 mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
+mod code_nav;
 mod events;
 mod fork;
 pub mod input_style;
@@ -53,9 +54,24 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
+actions!(
+    session,
+    [
+        Abort,
+        Stop,
+        ToggleAgents,
+        ToggleVoice,
+        BrowseCodeBlocks,
+        NextCodeBlock,
+        PrevCodeBlock,
+        CopyCodeBlock
+    ]
+);
 
 pub const CONTEXT: &str = "GentleSession";
+
+/// While the keyboard browses the answers' code blocks ([`BrowseCodeBlocks`]).
+pub const CODE_NAV: &str = "GentleSession && code_nav";
 
 /// After an Esc that closed something, how long further Esc presses only
 /// close things and never stop the turn.
@@ -189,6 +205,12 @@ pub struct SessionView {
     expanded: HashSet<usize>,
     /// Expanded answer code cards, keyed by item, text block and source offset.
     expanded_code: HashSet<(usize, usize, usize)>,
+    /// The code card the keyboard is on while browsing them (same key as
+    /// `expanded_code`); `None` when not browsing.
+    code_nav: Option<(usize, usize, usize)>,
+    /// Where each code card was drawn in the last frame, to scroll the one
+    /// browsed to into view.
+    code_card_bounds: code_nav::CardBounds,
     /// Generative UI surfaces the agent showed (`gentle_ui`), rebuilt
     /// from the transcript.
     genui: crate::features::genui::GenUi,
@@ -565,6 +587,8 @@ impl SessionView {
             bubble_images: Default::default(),
             expanded: HashSet::new(),
             expanded_code: HashSet::new(),
+            code_nav: None,
+            code_card_bounds: Default::default(),
             genui: Default::default(),
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
@@ -1317,7 +1341,10 @@ impl SessionView {
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
-        let closed = if self.usage.context_details_open {
+        let closed = if self.code_nav.is_some() {
+            self.exit_code_nav(window, cx);
+            true
+        } else if self.usage.context_details_open {
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
             self.focus_composer(window, cx);

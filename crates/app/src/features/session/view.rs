@@ -177,7 +177,7 @@ pub(super) fn ensure_markdown_block(
 /// Whether `text` may hold a Mermaid block: most messages don't, and they
 /// skip [`shown_markdown`]'s copy.
 fn has_mermaid(text: &str) -> bool {
-    text.contains("```mermaid") || text.contains("~~~mermaid")
+    gentle_core::markdown::has_mermaid(text)
 }
 
 /// What the renderer needs to know from the app, read once per sync.
@@ -428,6 +428,19 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Put the keyboard on the code card `key` (`None`: on none). The card
+    /// left and the one reached change height (the legend under the
+    /// browsed one), so their rows are measured again.
+    pub(super) fn set_code_nav(&mut self, key: Option<(usize, usize, usize)>) {
+        let was = std::mem::replace(&mut self.code_nav, key);
+        if was == key {
+            return;
+        }
+        for (ix, ..) in was.into_iter().chain(key) {
+            self.list.remeasure_items(ix..ix + 1);
+        }
+    }
+
     /// A Markdown block of the conversation: its drawn Mermaid diagrams as
     /// images, code spans naming a file as paths ([`paths`]), and under it
     /// the renderer's banner while diagrams can't be drawn (`id` names the
@@ -521,6 +534,7 @@ impl SessionView {
                         diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                     })
                     .when(!self.is_remote(), local_paths);
+                    let browsing = code && self.code_nav == Some(key);
                     column = if code {
                         if let Some(block) = block {
                             column.child(
@@ -529,13 +543,33 @@ impl SessionView {
                                         "answer-code-card-{}-{}-{}",
                                         segment_key.0, segment_key.1, segment.range.start
                                     )))
+                                    .relative()
                                     .w_full()
                                     .min_w_0()
                                     .rounded_lg()
                                     .border_1()
-                                    .border_color(ui::border())
+                                    .border_color(if browsing {
+                                        ui::petal()
+                                    } else {
+                                        ui::border()
+                                    })
                                     .p(rems(10. / 16.))
                                     .bg(ui::surface())
+                                    .child({
+                                        // Where the card is, to scroll the
+                                        // browsed one into view.
+                                        let cards = self.code_card_bounds.clone();
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                cards.borrow_mut().insert(key, bounds);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                    })
                                     .child(code_block_header(&block, cx))
                                     .child(
                                         div()
@@ -654,7 +688,8 @@ impl SessionView {
                                                         .child(count_label),
                                                 ),
                                         )
-                                    }),
+                                    })
+                                    .when(browsing, |card| card.child(code_nav_hints(cx))),
                             )
                         } else {
                             column.child(
@@ -2581,6 +2616,12 @@ impl Render for SessionView {
         RENDERS.with(|renders| renders.set(renders.get() + 1));
         // Its indicators on the live layer are placed again as it draws.
         self.live_slots.clear(cx.entity_id());
+        // The code cards record where they are drawn again; browsing them
+        // ends once the keyboard went elsewhere (a click in the composer).
+        self.code_card_bounds.borrow_mut().clear();
+        if self.code_nav.is_some() && !self.focus_handle.is_focused(window) {
+            self.set_code_nav(None);
+        }
         // A tab starts its backend once shown.
         self.ensure_started(window, cx);
         self.sync_view(cx);
@@ -2878,9 +2919,17 @@ impl Render for SessionView {
         }
 
         h_flex()
-            .key_context(CONTEXT)
+            .key_context(if self.code_nav.is_some() {
+                super::code_nav::KEY_CONTEXT
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::abort))
+            .on_action(cx.listener(Self::browse_code_blocks))
+            .on_action(cx.listener(Self::next_code_block))
+            .on_action(cx.listener(Self::prev_code_block))
+            .on_action(cx.listener(Self::copy_code_block))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
             .on_action(cx.listener(Self::on_toggle_voice))
@@ -3949,6 +3998,29 @@ pub(super) fn thought_text(text: SharedString) -> Div {
         .italic()
         .text_color(ui::muted())
         .child(text)
+}
+
+/// The legend under the code card the keyboard is on while browsing them:
+/// move, copy, back to the prompt, with the keys the live keymap runs them
+/// with (a hint whose action has no keys is left out).
+fn code_nav_hints(cx: &App) -> Div {
+    use super::{Abort, CopyCodeBlock, NextCodeBlock, PrevCodeBlock};
+    let context = Some(super::code_nav::KEY_CONTEXT);
+    let keys = |action: &dyn Action| ui::action_keys(action, context, cx).map(ui::kbd);
+    let moves: Vec<Div> = [keys(&PrevCodeBlock), keys(&NextCodeBlock)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let hints = [
+        (!moves.is_empty()).then(|| ui::hint(moves, language::text(cx, "session.code_nav.move"))),
+        keys(&CopyCodeBlock)
+            .map(|key| ui::hint([key], language::text(cx, "session.code_nav.copy"))),
+        keys(&Abort).map(|key| ui::hint([key], language::text(cx, "session.code_nav.back"))),
+    ];
+    div()
+        .pt_2()
+        .debug_selector(|| "answer-code-nav-hints".into())
+        .child(ui::hint_row(hints.into_iter().flatten()))
 }
 
 /// Along the top of a fenced block in an answer, after Tern's: its
