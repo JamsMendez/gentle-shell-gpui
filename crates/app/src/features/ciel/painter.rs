@@ -7,19 +7,18 @@
 //! A frame's display list (`gentle_core::scenes::kit::frame` documents the
 //! ops) maps to GPUI as follows:
 //! - circles: rounded quads;
-//! - polygon batches: one filled path per batch, tessellated with the
-//!   nonzero rule so overlaps fill once; a batch of one convex triangle or
-//!   quad is filled as a fan of its own points instead, the same area
-//!   without the tessellator ([`tessellate`]). Rings only turn from frame to
-//!   frame, so a batch is tessellated once and its triangles are turned
-//!   while it stays the same turned shape ([`rigid_turn`]);
-//! - polylines: stroked paths; GPUI's stroker has butt caps and miter
-//!   joins only, so round caps are half discs added to the path
-//!   ([`round_cap`]) and joins stay mitered (the scenes' turns are
-//!   shallow);
+//! - polygon batches: one filled path per batch, its polygons as contours
+//!   filled with the nonzero rule so overlaps fill once ([`fill_path`]).
+//!   Rings only turn from frame to frame, so a batch keeps its first shape
+//!   and draws it turned while it stays the same turned shape
+//!   ([`rigid_turn`]);
+//! - polylines: stroked paths with round caps and mitered joins (the
+//!   scenes' turns are shallow);
 //! - segments: two triangles each ([`segment_quad`], what the stroker
 //!   would make), lines of one 8-bit alpha step sharing a path
-//!   ([`AlphaStepGroups`], ascending steps), with round caps as above;
+//!   ([`AlphaStepGroups`], ascending steps), with round caps as half discs
+//!   ([`round_cap`]); every triangle is wound the same way, so under the
+//!   nonzero rule overlaps fill once;
 //! - a polygon batch or polyline that has kept its shape, only turning,
 //!   for [`MASK_AFTER`] frames (rings and their borders) is baked as an
 //!   alpha mask instead (an SVG GPUI rasterizes once into its atlas,
@@ -77,9 +76,10 @@ use gentle_core::scenes::kit::frame::{Frame, Op, Point as At, Rgb};
 use gentle_core::scenes::kit::raster::Bitmap;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Corners, FillOptions, FillRule, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Path, PathBuilder, PathStyle, Pixels,
-    Point, Radians, Render, RenderImage, Rgba, ScaledPixels, SharedString, Styled as _, Task,
-    TransformationMatrix, Window, canvas, div, fill, point, px, size,
+    InteractiveElement as _, IntoElement, LineCap, ParentElement as _, Path, PathBuilder,
+    PathStyle, Pixels, Point, Radians, Render, RenderImage, Rgba, ScaledPixels, SharedString,
+    StrokeOptions, Styled as _, Task, TransformationMatrix, Window, canvas, div, fill, point, px,
+    size,
 };
 
 #[cfg(doc)]
@@ -119,17 +119,19 @@ pub const ALERT_SELECTOR: &str = "ciel-alert-overlay";
 /// recently drawn go.
 const IMAGE_CACHE_MAX: usize = 64;
 
-/// How far, in pixels, a turned ring may stray from its tessellated shape
-/// turned: past it, the ring is tessellated again.
+/// How far, in pixels, a turned ring may stray from its kept shape turned:
+/// past it, the ring is kept anew.
 const TURN_TOLERANCE: f32 = 0.01;
 
 /// Frames a polygon batch or polyline keeps its shape (only turning)
 /// before it draws from a baked mask: a shape that keeps changing, as while a resize is
-/// dragged, stays triangles and bakes nothing.
+/// dragged, stays a path and bakes nothing.
 const MASK_AFTER: u32 = 30;
 
-/// A solid triangle's coverage coordinates in a GPUI path.
-const SOLID: (Point<f32>, Point<f32>, Point<f32>) = (point(0., 1.), point(0., 1.), point(0., 1.));
+/// The fill style of every filled path: overlaps fill once.
+const NONZERO: PathStyle = PathStyle::Fill(FillOptions {
+    fill_rule: FillRule::NonZero,
+});
 
 /// A baked image and the frame that last drew it.
 struct Cached {
@@ -153,12 +155,11 @@ impl<I> Default for Stream<I> {
     }
 }
 
-/// A polygon batch or polyline as last seen: how it is inked, its shape
-/// then, and the triangles that fill a batch once (none for a line).
+/// A polygon batch or polyline as last seen: how it is inked and its shape
+/// then.
 struct Kept {
     ink: MaskInk,
     reference: Vec<Vec<At>>,
-    triangles: Vec<[At; 3]>,
     /// Frames in a row it has been the reference turned.
     held: u32,
     /// The reference baked as a mask, and where for: the frame origin's
@@ -183,11 +184,6 @@ impl Kept {
     fn with_reference(reference: Vec<Vec<At>>, ink: MaskInk) -> Self {
         Self {
             ink,
-            triangles: if ink == MaskInk::Fill {
-                tessellate(&reference)
-            } else {
-                Vec::new()
-            },
             reference,
             held: 0,
             mask: None,
@@ -703,7 +699,7 @@ fn paint_shapes<I>(
     // Reused by every batch of segments of the run.
     let mut groups = AlphaStepGroups::default();
     for op in &frame.ops[range] {
-        window.paint_layer(bounds, |window| match op {
+        window.paint_layer(|window| match op {
             Op::Circles {
                 color: rgb,
                 circles,
@@ -737,15 +733,11 @@ fn paint_shapes<I>(
                 {
                     return;
                 }
-                let turned_now;
-                let triangles = match turn {
-                    Some(turn) => {
-                        turned_now = turned(&shape.triangles, turn, centre);
-                        &turned_now
-                    }
-                    None => &shape.triangles,
+                let path = match turn {
+                    Some(turn) => fill_path(&shape.reference, |p| at(turned(p, turn, centre))),
+                    None => fill_path(&shape.reference, at),
                 };
-                if let Some(path) = triangle_path(triangles, at) {
+                if let Some(path) = path {
                     window.paint_path(path, paint);
                 }
             }
@@ -771,10 +763,23 @@ fn paint_shapes<I>(
                 {
                     return;
                 }
+                // A lone point strokes nothing (no caps either).
                 let [first, rest @ ..] = points.as_slice() else {
                     return;
                 };
-                let mut builder = PathBuilder::stroke(px(*width));
+                if rest.is_empty() {
+                    return;
+                }
+                let mut builder =
+                    PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: *width,
+                        line_cap: if *closed {
+                            LineCap::Butt
+                        } else {
+                            LineCap::Round
+                        },
+                        ..StrokeOptions::default()
+                    }));
                 builder.move_to(at(*first));
                 for p in rest {
                     builder.line_to(at(*p));
@@ -782,15 +787,7 @@ fn paint_shapes<I>(
                 if *closed {
                     builder.close();
                 }
-                let Ok(mut path) = builder.build() else {
-                    return;
-                };
-                if !*closed && let (Some(second), Some(last)) = (rest.first(), rest.last()) {
-                    let before_last = points[points.len() - 2];
-                    add_cap(&mut path, *first, *second, *width, at);
-                    add_cap(&mut path, *last, before_last, *width, at);
-                }
-                if !path.vertices.is_empty() {
+                if let Ok(path) = builder.build() {
                     window.paint_path(path, paint);
                 }
             }
@@ -802,27 +799,26 @@ fn paint_shapes<I>(
                 groups.group(segments.iter().map(|segment| segment.alpha));
                 let opaque = color(*rgb, 1.);
                 for (step, lines) in groups.steps() {
-                    let Some(&first) = lines.first() else {
-                        continue;
-                    };
-                    let mut path = Path::new(at(segments[first].from));
+                    let mut builder = PathBuilder::fill().with_style(NONZERO);
+                    let mut any = false;
                     for line in lines.iter().map(|&i| &segments[i]) {
-                        for [a, b, c] in segment_quad(line.from, line.to, *width)
+                        for triangle in segment_quad(line.from, line.to, *width)
                             .into_iter()
                             .flatten()
                         {
-                            path.push_triangle((at(a), at(b), at(c)), SOLID);
+                            add_triangle(&mut builder, triangle, at);
+                            any = true;
                         }
                     }
                     for line in lines.iter().map(|&i| &segments[i]) {
                         if line.round_from {
-                            add_cap(&mut path, line.from, line.to, *width, at);
+                            any |= add_cap(&mut builder, line.from, line.to, *width, at);
                         }
                         if line.round_to {
-                            add_cap(&mut path, line.to, line.from, *width, at);
+                            any |= add_cap(&mut builder, line.to, line.from, *width, at);
                         }
                     }
-                    if !path.vertices.is_empty() {
+                    if any && let Ok(path) = builder.build() {
                         window.paint_path(path, with_alpha(opaque, f32::from(step) / 255.));
                     }
                 }
@@ -833,27 +829,43 @@ fn paint_shapes<I>(
     }
 }
 
-/// A round cap at `end` of a line of `width` coming from `from`.
+/// A round cap at `end` of a line of `width` coming from `from`; whether
+/// it added any triangle.
 fn add_cap(
-    path: &mut Path<Pixels>,
+    builder: &mut PathBuilder,
     end: At,
     from: At,
     width: f32,
     at: impl Fn(At) -> Point<Pixels>,
-) {
+) -> bool {
     let outward = At {
         x: end.x - from.x,
         y: end.y - from.y,
     };
-    for [a, b, c] in round_cap(end, outward, width / 2.) {
-        path.push_triangle((at(a), at(b), at(c)), SOLID);
+    let cap = round_cap(end, outward, width / 2.);
+    let any = cap.len() > 0;
+    for triangle in cap {
+        add_triangle(builder, triangle, &at);
     }
+    any
+}
+
+/// `triangle`, placed by `at`, as a contour of `builder`, every triangle
+/// wound the same way so that overlaps add up under the nonzero rule
+/// instead of cancelling.
+fn add_triangle(builder: &mut PathBuilder, [a, b, c]: [At; 3], at: impl Fn(At) -> Point<Pixels>) {
+    let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let (b, c) = if cross < 0. { (c, b) } else { (b, c) };
+    builder.move_to(at(a));
+    builder.line_to(at(b));
+    builder.line_to(at(c));
+    builder.close();
 }
 
 /// Shape `index` of the frame's polygon batches and polylines, inked by
 /// `ink`: kept, with the turn that carries its reference onto `shapes`
 /// about `centre` as `(sin, cos)`, when `shapes` is that shape turned; else
-/// kept anew (a batch tessellated), with no turn.
+/// kept anew, with no turn.
 fn keep<'a>(
     kept: &'a mut Vec<Option<Kept>>,
     index: usize,
@@ -882,19 +894,13 @@ fn keep<'a>(
     (shape, turn)
 }
 
-/// `triangles` turned by `(sin, cos)` about `centre`.
-fn turned(triangles: &[[At; 3]], (sin, cos): (f32, f32), centre: At) -> Vec<[At; 3]> {
-    let turn = |q: At| {
-        let (dx, dy) = (q.x - centre.x, q.y - centre.y);
-        At {
-            x: centre.x + dx * cos - dy * sin,
-            y: centre.y + dx * sin + dy * cos,
-        }
-    };
-    triangles
-        .iter()
-        .map(|triangle| triangle.map(turn))
-        .collect()
+/// `q` turned by `(sin, cos)` about `centre`.
+fn turned(q: At, (sin, cos): (f32, f32), centre: At) -> At {
+    let (dx, dy) = (q.x - centre.x, q.y - centre.y);
+    At {
+        x: centre.x + dx * cos - dy * sin,
+        y: centre.y + dx * sin + dy * cos,
+    }
 }
 
 /// Paint `shape`'s reference turned by `(sin, cos)` about `centre` from
@@ -948,50 +954,12 @@ fn paint_mask(
         .is_ok()
 }
 
-/// The triangles that fill `polygons` once where they overlap (nonzero, as
-/// the JS fills one path), in frame pixels. A batch of one convex triangle
-/// or quad ([`small_convex`]) is a fan from its first point: the same area
-/// as the tessellator fills, with its own points, at a fraction of the
-/// cost. Any other batch is [`tessellated`].
-fn tessellate(polygons: &[Vec<At>]) -> Vec<[At; 3]> {
-    if let [polygon] = polygons
-        && small_convex(polygon)
-    {
-        return (1..polygon.len() - 1)
-            .map(|i| [polygon[0], polygon[i], polygon[i + 1]])
-            .collect();
-    }
-    tessellated(polygons)
-}
-
-/// Whether `polygon` is a triangle or quad that is convex and not
-/// degenerate: every point finite and the turns at its corners (the cross
-/// products of consecutive edges) all strictly of one sign. A fan of it
-/// then covers it exactly once.
-fn small_convex(polygon: &[At]) -> bool {
-    let n = polygon.len();
-    if !(3..=4).contains(&n) || !polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return false;
-    }
-    let turn = |i: usize| {
-        let (a, b, c) = (polygon[i], polygon[(i + 1) % n], polygon[(i + 2) % n]);
-        (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-    };
-    (0..n).all(|i| turn(i) > 0.) || (0..n).all(|i| turn(i) < 0.)
-}
-
-/// The triangles GPUI's tessellator fills `polygons` with, once where they
-/// overlap (nonzero). Should it fail, each convex polygon as a fan
-/// (overlaps then fill twice).
-fn tessellated(polygons: &[Vec<At>]) -> Vec<[At; 3]> {
-    let to = |p: &At| point(px(p.x), px(p.y));
-    let back = |p: Point<Pixels>| At {
-        x: f32::from(p.x),
-        y: f32::from(p.y),
-    };
-    let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(
-        FillOptions::default().with_fill_rule(FillRule::NonZero),
-    ));
+/// One GPUI path filling `polygons` (each closed, under 3 points skipped)
+/// with the nonzero rule, as the JS fills one path: overlaps fill once.
+/// Placed by `at`; `None` when nothing is filled.
+fn fill_path(polygons: &[Vec<At>], at: impl Fn(At) -> Point<Pixels>) -> Option<Path> {
+    let mut builder = PathBuilder::fill().with_style(NONZERO);
+    let mut any = false;
     for polygon in polygons {
         let [first, rest @ ..] = polygon.as_slice() else {
             continue;
@@ -999,44 +967,17 @@ fn tessellated(polygons: &[Vec<At>]) -> Vec<[At; 3]> {
         if rest.len() < 2 {
             continue;
         }
-        builder.move_to(to(first));
+        builder.move_to(at(*first));
         for p in rest {
-            builder.line_to(to(p));
+            builder.line_to(at(*p));
         }
         builder.close();
+        any = true;
     }
-    match builder.build() {
-        Ok(path) => path
-            .vertices
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|[a, b, c]| {
-                [
-                    back(a.xy_position),
-                    back(b.xy_position),
-                    back(c.xy_position),
-                ]
-            })
-            .collect(),
-        Err(_) => polygons
-            .iter()
-            .filter(|polygon| polygon.len() >= 3)
-            .flat_map(|polygon| {
-                (1..polygon.len() - 1).map(|i| [polygon[0], polygon[i], polygon[i + 1]])
-            })
-            .collect(),
+    if !any {
+        return None;
     }
-}
-
-/// One GPUI path of solid `triangles`, placed by `at`.
-fn triangle_path(triangles: &[[At; 3]], at: impl Fn(At) -> Point<Pixels>) -> Option<Path<Pixels>> {
-    let first = triangles.first()?;
-    let mut path = Path::new(at(first[0]));
-    for [a, b, c] in triangles {
-        path.push_triangle((at(*a), at(*b), at(*c)), SOLID);
-    }
-    Some(path)
+    builder.build().ok()
 }
 
 /// `bitmap` (straight RGBA) as a picture GPUI draws: straight alpha in
@@ -1072,7 +1013,6 @@ mod tests {
             (
                 kept.ink,
                 kept.reference.clone(),
-                kept.triangles.clone(),
                 kept.held,
                 kept.mask.is_some(),
             )
@@ -1103,7 +1043,6 @@ mod tests {
                 "{old_ink:?} -> {new_ink:?}"
             );
             assert!(kept.mask.is_none() && kept.held == 0);
-            assert_eq!(kept.triangles.is_empty(), new_ink != MaskInk::Fill);
         }
     }
 
@@ -1231,95 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_polygons_fill_once() {
-        let square = |x: f32| {
-            vec![
-                At { x, y: 0. },
-                At { x: x + 10., y: 0. },
-                At { x: x + 10., y: 10. },
-                At { x, y: 10. },
-            ]
-        };
-        let area = |triangles: &[[At; 3]]| -> f32 {
-            triangles
-                .iter()
-                .map(|[a, b, c]| {
-                    0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs()
-                })
-                .sum()
-        };
-        // Two 10 x 10 squares overlapping by half: 150, not 200.
-        let triangles = tessellate(&[square(0.), square(5.)]);
-        assert!(
-            (area(&triangles) - 150.).abs() < 0.01,
-            "{}",
-            area(&triangles)
-        );
-    }
-
-    fn p(x: f32, y: f32) -> At {
-        At { x, y }
-    }
-
-    /// The area `triangles` cover, counting overlaps twice.
-    fn area(triangles: &[[At; 3]]) -> f32 {
-        triangles
-            .iter()
-            .map(|[a, b, c]| 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs())
-            .sum()
-    }
-
-    #[test]
-    fn a_single_convex_triangle_or_quad_fills_as_a_fan_of_its_own_points() {
-        let triangle = vec![p(1., 2.), p(9., 3.), p(4., 8.)];
-        let quad = vec![p(0., 0.), p(10., 1.), p(12., 9.), p(-1., 7.)];
-        for (polygon, polygon_area) in [(triangle, 22.5), (quad, 85.5)] {
-            for polygon in [polygon.clone(), polygon.into_iter().rev().collect()] {
-                let batch = vec![polygon.clone()];
-                let fan = tessellate(&batch);
-                assert_eq!(fan.len(), polygon.len() - 2, "{polygon:?}");
-                assert!(
-                    fan.iter().flatten().all(|q| polygon.contains(q)),
-                    "its own points: {fan:?}"
-                );
-                // Not overlapping and not short of the polygon: its area,
-                // as the tessellator fills it.
-                assert!((area(&fan) - polygon_area).abs() < 1e-3, "{}", area(&fan));
-                let filled = tessellated(&batch);
-                assert!(
-                    (area(&filled) - polygon_area).abs() < 1e-3,
-                    "{}",
-                    area(&filled)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn other_batches_keep_the_tessellator() {
-        let concave = vec![p(0., 0.), p(10., 0.), p(3., 3.), p(0., 10.)];
-        let bow_tie = vec![p(0., 0.), p(10., 10.), p(10., 0.), p(0., 10.)];
-        let collinear = vec![p(0., 0.), p(5., 0.), p(10., 0.), p(10., 10.)];
-        let pentagon = vec![p(5., 0.), p(10., 4.), p(8., 10.), p(2., 10.), p(0., 4.)];
-        let two = vec![
-            vec![p(0., 0.), p(4., 0.), p(0., 4.)],
-            vec![p(10., 10.), p(14., 10.), p(10., 14.)],
-        ];
-        for batch in [
-            vec![concave],
-            vec![bow_tie],
-            vec![collinear],
-            vec![pentagon],
-            two,
-        ] {
-            assert_eq!(tessellate(&batch), tessellated(&batch), "{batch:?}");
-        }
-        assert!(!small_convex(&[p(0., 0.), p(f32::NAN, 0.), p(0., 4.)]));
-        assert!(!small_convex(&[p(0., 0.), p(f32::INFINITY, 0.), p(0., 4.)]));
-    }
-
-    #[test]
-    fn a_turned_batch_reuses_its_tessellation() {
+    fn a_turned_batch_reuses_its_shape() {
         let centre = At { x: 50., y: 50. };
         let batch = vec![vec![
             At { x: 60., y: 50. },
@@ -1330,10 +1181,8 @@ mod tests {
         let (shape, turn) = keep(&mut kept, 1, &batch, MaskInk::Fill, centre);
         assert!(turn.is_none());
         assert_eq!(shape.held, 0);
-        let first = shape.triangles.clone();
-        assert_eq!(first.len(), 1);
         assert_eq!(kept.len(), 2);
-        // A quarter turn: the kept triangles, turned.
+        // A quarter turn: the kept shape, turned.
         let quarter = |p: &At| At {
             x: centre.x - (p.y - centre.y),
             y: centre.y + (p.x - centre.x),
@@ -1346,12 +1195,11 @@ mod tests {
             "the reference stays the first shape"
         );
         assert_eq!(shape.held, 1);
-        let again = turned(&shape.triangles, turn, centre);
-        for (p, q) in again[0].iter().zip(&first[0]) {
-            let expected = quarter(q);
+        for q in &shape.reference[0] {
+            let (p, expected) = (turned(*q, turn, centre), quarter(q));
             assert!((p.x - expected.x).abs() < 1e-3 && (p.y - expected.y).abs() < 1e-3);
         }
-        // Another shape: tessellated anew, and held from scratch.
+        // Another shape: kept anew, and held from scratch.
         let other = vec![vec![
             At { x: 0., y: 0. },
             At { x: 5., y: 0. },
@@ -1361,13 +1209,14 @@ mod tests {
         assert!(turn.is_none());
         assert_eq!(shape.reference, other);
         assert_eq!(shape.held, 0);
-        // The same points as a line: another shape, with no fill.
+        // The same points as a line: another shape.
         let line = MaskInk::Stroke {
             width: 1.,
             closed: true,
         };
         let (shape, turn) = keep(&mut kept, 1, &other, line, centre);
         assert!(turn.is_none());
-        assert!(shape.triangles.is_empty());
+        assert_eq!(shape.ink, line);
+        assert_eq!(shape.held, 0);
     }
 }
