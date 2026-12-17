@@ -868,7 +868,7 @@ impl Render for Workspace {
                                                         cx,
                                                     )
                                                 })),
-                                       )
+                                        )
                                         .child(
                                             ActionButton::new("open-palette")
                                                 .debug_selector(|| "title-open-palette".into())
