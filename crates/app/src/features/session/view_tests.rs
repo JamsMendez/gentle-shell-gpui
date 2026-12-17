@@ -3531,14 +3531,18 @@ fn user_bubble_folded_html_keeps_content_literal(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn user_bubble_html_indented_content_has_no_escape_backslashes(cx: &mut TestAppContext) {
+    // The bubble drops a line's leading spaces: the indent shows as no-break
+    // spaces.
     let source = "<div>\n\n    **literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]
 fn user_bubble_html_tab_indentation_is_literal(cx: &mut TestAppContext) {
     let source = "<div>\n\n\t**literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]
@@ -8548,6 +8552,40 @@ fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppCont
         assert_eq!(state.bounds_for_item(row).unwrap().top(), y);
         assert!(!state.is_following_tail());
     }
+}
+
+/// A record the host dropped for the line limit is a warning in the
+/// transcript the snapshot before it loaded; the tab keeps its backend.
+#[gpui::test]
+fn a_dropped_record_warns_without_stopping_the_tab(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT,
+        "messages": [{"role": "user", "content": "hello"}], "state": {}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Event(snapshot),
+                Incoming::Event(json!({"type": pi_rpc::remote::RECORD_DROPPED})),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.transcript.items.last(),
+            Some(Item::Notice { level: NoticeLevel::Warning, text })
+                if text == "Part of this session's output was over 32 MiB and was dropped. The session keeps running; the conversation was reloaded without it."
+        ));
+        assert!(!matches!(
+            view.backend.status,
+            super::state::BackendStatus::Exited(_)
+        ));
+    });
 }
 
 /// A snapshot onto a tab that already shows its conversation (a remote tab

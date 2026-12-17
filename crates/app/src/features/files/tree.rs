@@ -2466,6 +2466,8 @@ impl Render for FileTreeView {
             h_flex().flex_none().px_2().pb_1p5().child(
                 ui::field()
                     .id("file-tree-search")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "files.tree.search"))
                     .flex_1()
                     .min_w_0()
                     .h(rems(30. / 16.))
@@ -2478,7 +2480,8 @@ impl Render for FileTreeView {
                             .text_size(rems(12.5 / 16.))
                             .text_color(ui::faint())
                             .child(language::text(cx, "files.tree.search")),
-                    ),
+                    )
+                    .test_support(),
             )
         });
         // The repository at a glance, where the eye ends: the branch (a
@@ -3065,13 +3068,12 @@ mod remote_tests {
             cx.on_action(move |open: &OpenFile, _| seen.borrow_mut().push(open.clone()));
         });
         let root = local.clone();
-        let (window, tree) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(root, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(root, window, cx))
             })
-            .unwrap();
+        });
+        let (window, tree) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut VisualTestContext::from_window(window, cx);
         let events: Rc<RefCell<Vec<FileTreeEvent>>> = Rc::default();
         let heard_events = events.clone();
@@ -3262,13 +3264,12 @@ mod remote_tests {
                 path: None,
             });
         });
-        let (window, tree) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(local, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(local, window, cx))
             })
-            .unwrap();
+        });
+        let (window, tree) = cx.foreground_executor().block_test(opening).unwrap();
         (tree, VisualTestContext::from_window(window, cx).into_mut())
     }
 
