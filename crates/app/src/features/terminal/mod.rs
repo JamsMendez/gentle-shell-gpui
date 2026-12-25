@@ -1694,7 +1694,8 @@ impl TerminalView {
     }
 
     /// A press: the program's when it asked for the mouse (Shift keeps the
-    /// left button's selection local, and sends nothing), else a selection.
+    /// left button's selection local, and sends nothing; vi mode keeps every
+    /// press), else a selection.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1702,7 +1703,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        let reports = self.modes().intersects(Mode::MOUSE_MODE);
+        // In vi mode the mouse is the pane's, as the wheel is.
+        let reports = !self.vi_active() && self.modes().intersects(Mode::MOUSE_MODE);
         let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
         if selecting {
             let (point, side) = self.grid_point(event.position);
@@ -1790,7 +1792,9 @@ impl TerminalView {
                     Some(code) => code | mouse::MOTION,
                     None => return,
                 },
-                None if mode.contains(Mode::MOUSE_MOTION) => mouse::NO_BUTTON | mouse::MOTION,
+                None if mode.contains(Mode::MOUSE_MOTION) && !self.vi_active() => {
+                    mouse::NO_BUTTON | mouse::MOTION
+                }
                 _ => return,
             };
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);

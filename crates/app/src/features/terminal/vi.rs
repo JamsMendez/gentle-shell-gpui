@@ -319,7 +319,10 @@ fn last_line(term: &Crosswords<Listener>) -> Line {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
-    use gpui_kit::{Entity, Focusable as _, TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point,
+        px,
+    };
     use rio_vt::crosswords::pos::{Column, Line, Pos as GridPoint};
     use rio_vt::performer::handler::Processor;
 
@@ -414,6 +417,27 @@ mod tests {
         cx.dispatch_action(keys::Paste);
         assert!(vi_on(&view, &mut cx));
         assert_eq!(written(), b"", "a key in vi mode reached the shell");
+    }
+
+    /// In vi mode the mouse is the pane's, even over a program that asked for
+    /// it: a drag selects, and neither it nor a plain move is reported.
+    #[gpui::test]
+    fn the_mouse_in_vi_mode_never_reaches_the_program(cx: &mut TestAppContext) {
+        let (view, mut cx) = terminal(cx);
+        view.update(&mut cx, |view, _| {
+            let mut parser = Processor::default();
+            parser.advance(&mut *view.term.lock(), b"\x1b[?1003h\x1b[?1006h");
+        });
+        cx.dispatch_action(keys::ToggleViMode);
+        let area = cx.debug_bounds("terminal-input").expect("the terminal");
+        let from = area.origin + point(px(30.), px(20.));
+        let to = area.origin + point(px(90.), px(20.));
+        cx.simulate_mouse_move(from, None, Modifiers::none());
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(written(), b"", "the mouse in vi mode reached the program");
+        assert!(has_selection(&view, &mut cx), "the drag selected nothing");
     }
 
     /// Ctrl+C leaves vi mode, sends the shell nothing and arms no close.
