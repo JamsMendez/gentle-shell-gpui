@@ -665,6 +665,16 @@ impl SessionView {
         let row = h_flex()
             .id("todo-line-row")
             .debug_selector(|| "todo-line".into())
+            .role(Role::Button)
+            .aria_label(language::text(
+                cx,
+                if self.todo.open {
+                    "session.todo.hide"
+                } else {
+                    "session.todo.show"
+                },
+            ))
+            .aria_expanded(self.todo.open)
             .w_full()
             .h(rems(LINE_ROW / 16.))
             .px_3()
@@ -703,7 +713,8 @@ impl SessionView {
                     .xsmall()
                     .text_color(ui::faint())
                     .rotate(gpui_kit::radians(std::f32::consts::PI * t)),
-            );
+            )
+            .test_support();
         let list = (t > 0.01).then(|| {
             div()
                 .h(rems(content * t / 16.))
@@ -1039,9 +1050,15 @@ impl SessionView {
                 .with_animation(
                     "todo-panel-in",
                     Animation::new(Duration::from_millis(280)),
-                    |panel, t| {
+                    move |panel, t| {
                         let s = ui::spring(t);
-                        panel.opacity(s.min(1.)).ml(px(24. * (1. - s)))
+                        // The column only fades in: a margin would change
+                        // the room it takes beside the conversation, which
+                        // `todo_pane_width` counts as `PANEL_W`, and flip
+                        // the panel and the island every frame (#681).
+                        panel
+                            .opacity(s.min(1.))
+                            .when(floats, |panel| panel.ml(px(24. * (1. - s))))
                     },
                 )
                 .into_any_element(),
@@ -1155,6 +1172,9 @@ impl SessionView {
                         div()
                             .id("todo-card-more")
                             .debug_selector(|| "todo-card-more".into())
+                            .role(Role::Button)
+                            .aria_label(more.clone())
+                            .aria_expanded(open)
                             .px_2()
                             .text_xs()
                             .text_color(ui::muted())
@@ -1164,7 +1184,8 @@ impl SessionView {
                                 this.todo.open = !this.todo.open;
                                 cx.notify();
                             }))
-                            .child(more),
+                            .child(more)
+                            .test_support(),
                     )
                 })
                 .with_animation(
@@ -1200,6 +1221,16 @@ impl SessionView {
         let next_prefix = language::text(cx, "session.todo.next.prefix");
         let head = h_flex()
             .id("todo-corner-head")
+            .role(Role::Button)
+            .aria_label(language::text(
+                cx,
+                if self.todo.open {
+                    "session.todo.hide"
+                } else {
+                    "session.todo.show"
+                },
+            ))
+            .aria_expanded(self.todo.open)
             .gap_2()
             .items_center()
             .cursor_pointer()
@@ -1259,7 +1290,8 @@ impl SessionView {
                                 .child(format!("{next_prefix} {}", next.title)),
                         )
                     }),
-            );
+            )
+            .test_support();
         let list = (t > 0.01).then(|| {
             div()
                 .h(rems(content * t / 16.))
@@ -1352,6 +1384,16 @@ impl SessionView {
         let ring = h_flex()
             .id("todo-ring")
             .debug_selector(|| "todo-ring".into())
+            .role(Role::Button)
+            .aria_label(language::text(
+                cx,
+                if self.todo.open {
+                    "session.todo.hide"
+                } else {
+                    "session.todo.show"
+                },
+            ))
+            .aria_expanded(self.todo.open)
             .flex_none()
             .h_5()
             .px_1()
@@ -1400,7 +1442,8 @@ impl SessionView {
                         ui::muted()
                     })
                     .child(progress.label()),
-            );
+            )
+            .test_support();
         if reduce {
             return Some(ring.into_any_element());
         }
@@ -1491,6 +1534,8 @@ impl SessionView {
                                 .child(
                                     div()
                                         .id("todo-drawer-close")
+                                        .role(Role::Button)
+                                        .aria_label(language::text(cx, "session.todo.hide"))
                                         .flex_none()
                                         .size(rems(22. / 16.))
                                         .flex()
@@ -1507,7 +1552,8 @@ impl SessionView {
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.toggle_todo(cx)),
                                         )
-                                        .child(Icon::new(IconName::ChevronDown).xsmall()),
+                                        .child(Icon::new(IconName::ChevronDown).xsmall())
+                                        .test_support(),
                                 ),
                         )
                         .child(

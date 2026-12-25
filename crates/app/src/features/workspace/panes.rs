@@ -189,6 +189,7 @@ impl Workspace {
                 this.on_session_event(id, session, event, window, cx)
             },
         )];
+        let seen_run = session.read(cx).last_finished().0;
         let mut pane = Pane {
             item: PaneItem {
                 kind: PaneKind::Agent,
@@ -209,6 +210,8 @@ impl Workspace {
             needs_you: false,
             failed_at: None,
             waiting_since: None,
+            done_unseen: false,
+            seen_run,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -313,6 +316,7 @@ impl Workspace {
                     let (view, dir) = (view.clone(), self.docs_skill_dir(cx));
                     view.update(cx, |view, cx| view.set_skill_dir(dir, cx));
                 }
+                self.sync_marks(cx);
                 if changed {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
@@ -327,7 +331,12 @@ impl Workspace {
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
-            SessionEvent::OpenProviders => self.open_providers(window, cx),
+            SessionEvent::OpenProviders => self.open_providers_for(session, window, cx),
+            SessionEvent::ShowProfiles(view) => {
+                // The screen's events go to the active agent.
+                self.reveal_pane(id, window, cx);
+                self.show_profiles(view.clone(), window, cx);
+            }
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),
@@ -486,6 +495,10 @@ impl Workspace {
                             TerminalEvent::Exited => this.close_pane_now(id, window, cx),
                             TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
                             TerminalEvent::TitleChanged => {}
+                            // A clicked file link opens like an agent's file.
+                            TerminalEvent::OpenPath { path, line } => {
+                                this.open_file_at(path.clone(), *line, window, cx)
+                            }
                             // It may have moved (`cd`): the docked panels
                             // follow the focused shell without a redraw.
                             TerminalEvent::ShellWrote => {
@@ -514,6 +527,8 @@ impl Workspace {
             needs_you: false,
             failed_at: None,
             waiting_since: None,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -602,6 +617,8 @@ impl Workspace {
             needs_you: false,
             failed_at: None,
             waiting_since: None,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
         };
@@ -689,6 +706,9 @@ impl Workspace {
                         }
                     }
                     TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+                    TerminalEvent::OpenPath { path, line } => {
+                        this.open_file_at(path.clone(), *line, window, cx)
+                    }
                     // Only a shell of this computer tells it.
                     TerminalEvent::ShellWrote => {}
                 },

@@ -46,10 +46,15 @@ pub use surface::WebSurface;
 /// the app's extensions folder with this executable's path in it.
 pub fn install_extension() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let source = include_str!("gentle-browser.ts").replace(
-        "__GENTLE_APP__",
-        &serde_json::Value::from(exe.to_string_lossy()).to_string(),
-    );
+    let source = include_str!("gentle-browser.ts")
+        .replace(
+            "// __HOST_PATH__",
+            include_str!("../../shared/host-path.ts"),
+        )
+        .replace(
+            "__GENTLE_APP__",
+            &serde_json::Value::from(exe.to_string_lossy()).to_string(),
+        );
     let path = crate::shared::data_dir::app()?
         .join("extensions")
         .join("gentle-browser.ts");
@@ -1068,9 +1073,12 @@ impl BrowserPanel {
         }
     }
 
-    /// Follow the page's own navigation (an agent's link), for the header.
+    /// Follow the page's own navigation (an agent's link), for the header
+    /// and for a view built later (a parked page started again).
     pub fn set_url(&mut self, url: String, cx: &mut Context<Self>) {
         if self.url != url {
+            self.surface
+                .update(cx, |surface, _| surface.follow(url.clone()));
             self.url = url;
             cx.notify();
         }
@@ -1311,6 +1319,13 @@ impl BrowserPanel {
             })
     }
 
+    /// [`Self::tipped`] for an icon-only button, which takes its tooltip as
+    /// its accessible name (a label it shows wins over it).
+    fn tipped_button(&self, button: ActionButton, label: impl Into<SharedString>) -> Stateful<Div> {
+        let label = label.into();
+        self.tipped(button.aria_label(label.clone()), label)
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.title(cx);
         let icon = if self.label.is_some() {
@@ -1474,6 +1489,7 @@ impl BrowserPanel {
                     })
                     .child(
                         ActionButton::new("browser-profile")
+                            .aria_expanded(self.choosing.is_some())
                             .disabled(self.address_field.is_some())
                             .secondary()
                             .xsmall()
@@ -1499,7 +1515,7 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::RotateCw))
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.reload"))
+                                self.tipped_button(button, language::text(cx, "browser.reload"))
                             }),
                     )
                     .child(
@@ -1512,7 +1528,7 @@ impl BrowserPanel {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copied_url.clone()))
                             })
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.copy_url"))
+                                self.tipped_button(button, language::text(cx, "browser.copy_url"))
                             }),
                     )
                     .child(
@@ -1525,7 +1541,10 @@ impl BrowserPanel {
                                 this.choose(Some(Choosing::Clearing), cx)
                             }))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.profiles.clear"))
+                                self.tipped_button(
+                                    button,
+                                    language::text(cx, "browser.profiles.clear"),
+                                )
                             }),
                     )
                     .child(
@@ -1536,7 +1555,10 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::ArrowUpRight))
                             .on_click(move |_, _, cx| external::open(&url, cx))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.open_external"))
+                                self.tipped_button(
+                                    button,
+                                    language::text(cx, "browser.open_external"),
+                                )
                             }),
                     )
                     .when(!in_pane, |row| {
@@ -1550,7 +1572,10 @@ impl BrowserPanel {
                                         cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Promote)),
                                     )
                                     .map(|button| {
-                                        self.tipped(button, language::text(cx, "browser.to_pane"))
+                                        self.tipped_button(
+                                            button,
+                                            language::text(cx, "browser.to_pane"),
+                                        )
                                     }),
                             ),
                         )
@@ -1576,7 +1601,7 @@ impl BrowserPanel {
                                     )
                                 }))
                                 .map(|button| {
-                                    self.tipped(
+                                    self.tipped_button(
                                         button,
                                         language::text(
                                             cx,
@@ -1614,7 +1639,7 @@ impl BrowserPanel {
                                     cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx)),
                                 )
                                 .map(|button| {
-                                    self.tipped(
+                                    self.tipped_button(
                                         button,
                                         language::text(
                                             cx,
@@ -1637,7 +1662,7 @@ impl BrowserPanel {
                             .icon(Icon::new(IconName::Minus))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide)))
                             .map(|button| {
-                                self.tipped(button, language::text(cx, "browser.hide_tip"))
+                                self.tipped_button(button, language::text(cx, "browser.hide_tip"))
                             }),
                     )
                     .child(
@@ -1646,7 +1671,9 @@ impl BrowserPanel {
                             .xsmall()
                             .icon(Icon::new(IconName::X))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close)))
-                            .map(|button| self.tipped(button, language::text(cx, "browser.close"))),
+                            .map(|button| {
+                                self.tipped_button(button, language::text(cx, "browser.close"))
+                            }),
                     ),
             )
     }
@@ -1713,6 +1740,7 @@ impl BrowserPanel {
                             .map_or_else(|| kind.clone(), |name| format!("{name} · {kind}"));
                         let selected = profile == current;
                         ActionButton::new(("browser-profile-pick", ix))
+                            .aria_toggled(selected.into())
                             .secondary()
                             .small()
                             .icon(Icon::new(if selected {
