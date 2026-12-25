@@ -290,7 +290,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &scene.clone().glyph_rings(240.0)));
         let wider = scene.glyph_rings(320.0);
         assert_eq!(wider.min_d, 320.0);
-        assert_eq!(wider.gold.glyphs.len(), 51);
+        assert_eq!(wider.gold.glyphs.len(), 49);
         // A 240 x 420 frame keeps the 240 rings: only the short side counts.
         let _ = scene.frame(0.0, 420.0, 240.0);
         let again = scene.glyph_rings(240.0);

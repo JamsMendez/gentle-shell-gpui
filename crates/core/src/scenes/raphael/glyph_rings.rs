@@ -13,8 +13,11 @@
 //! blend mode here, so it becomes geometry: the border batch is the nib
 //! outline minus the punch, cut into convex pieces, and the interior batch
 //! is the punch itself. In the mini the rim floor erodes the gold nib to
-//! nothing or to a sliver under [`GLYPH_RING_MIN_PUNCH_WIDTH_PX`], so the
-//! gold glyphs are all border, as they look in the JS.
+//! nothing, so the gold glyphs are all border, as they look in the JS.
+//!
+//! The blue ring is the JS's. The gold one departs from it on purpose: it
+//! is written with a finer pen ([`GLYPH_RING_GOLD_PEN`]), since its letters
+//! are so small that the JS nib closes them into solid blocks.
 
 use super::frame::{
     FrameBuilder, ImageId, Rgb, ScenePoint, WALLPAPER_DISC_GLOW_RADIUS, WALLPAPER_DISC_GLOW_STEP,
@@ -74,6 +77,34 @@ pub const GLYPH_RING_DELIMITER_SEGMENTS: usize = 128;
 /// as border. The JS punches them too, but at this width they do not show,
 /// and each one would cut its nib hull into several more convex pieces.
 pub const GLYPH_RING_MIN_PUNCH_WIDTH_PX: f64 = 0.3;
+
+/// The broad nib a script ring is written with, and how tightly its
+/// letters are packed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScriptPen {
+    /// Nib length over the glyph height: the stem width.
+    pub nib_fraction: f64,
+    /// The least nib thickness, in scene units: the hairline width.
+    pub min_thickness: f64,
+    /// Letters added beyond what fits at the letter gap.
+    pub extra_letters: usize,
+}
+
+/// The pen `buildScriptRingSprites` writes both rings with; here, the blue
+/// one.
+pub const GLYPH_RING_JS_PEN: ScriptPen = ScriptPen {
+    nib_fraction: RING_SCRIPT_NIB_FRACTION,
+    min_thickness: GLYPH_RING_BORDER_WIDTH_FLOOR_PX,
+    extra_letters: RING_SCRIPT_EXTRA_LETTERS,
+};
+/// Native only: the gold ring's finer pen. Its letters are under 9 px tall
+/// in the Companion, where the JS pen fills their counters and the gaps
+/// between them.
+pub const GLYPH_RING_GOLD_PEN: ScriptPen = ScriptPen {
+    nib_fraction: 0.12,
+    min_thickness: 0.4,
+    extra_letters: 0,
+};
 
 /// A ring between two radii, in scene units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,13 +238,13 @@ pub struct ScriptRingMetrics {
     pub max_glyphs: usize,
 }
 
-/// The metrics of the script ring in `annulus` for a short side `min_d`.
-pub fn script_ring_metrics(annulus: Annulus, min_d: f64) -> ScriptRingMetrics {
+/// The metrics of the script ring in `annulus` for a short side `min_d`,
+/// written with `pen`.
+pub fn script_ring_metrics(annulus: Annulus, min_d: f64, pen: ScriptPen) -> ScriptRingMetrics {
     let margin = glyph_ring_edge_margin_px(min_d) * RING_SCRIPT_EDGE_MARGIN_FACTOR;
     let target_height = annulus.outer_radius - annulus.inner_radius - 2.0 * margin;
-    let nib_length = target_height * RING_SCRIPT_NIB_FRACTION;
-    let nib_thickness =
-        (target_height * RING_SCRIPT_NIB_THIN_FRACTION).max(GLYPH_RING_BORDER_WIDTH_FLOOR_PX);
+    let nib_length = target_height * pen.nib_fraction;
+    let nib_thickness = (target_height * RING_SCRIPT_NIB_THIN_FRACTION).max(pen.min_thickness);
     let rim = (nib_length * RING_SCRIPT_NIB_ANGLE.cos() * GLYPH_RING_BORDER_FRACTION)
         .max(GLYPH_RING_BORDER_WIDTH_FLOOR_PX);
     let reach = nib_reach(nib_length, nib_thickness);
@@ -261,9 +292,15 @@ pub struct RingGlyph {
 }
 
 /// `buildScriptRingSprites` without the bitmaps: the glyphs of the script
-/// ring in `annulus` seeded by `seed`, as many as the word layout draws.
-pub fn script_ring_glyphs(annulus: Annulus, min_d: f64, seed: u32) -> Vec<RingGlyph> {
-    let metrics = script_ring_metrics(annulus, min_d);
+/// ring in `annulus` seeded by `seed` and written with `pen`, as many as
+/// the word layout draws.
+pub fn script_ring_glyphs(
+    annulus: Annulus,
+    min_d: f64,
+    seed: u32,
+    pen: ScriptPen,
+) -> Vec<RingGlyph> {
+    let metrics = script_ring_metrics(annulus, min_d, pen);
     let glyphs: Vec<_> = (0..metrics.max_glyphs)
         .map(|i| make_script_glyph(i as u32, seed))
         .collect();
@@ -277,7 +314,7 @@ pub fn script_ring_glyphs(annulus: Annulus, min_d: f64, seed: u32) -> Vec<RingGl
         metrics.letter_gap,
         metrics.word_space,
         seed,
-        RING_SCRIPT_EXTRA_LETTERS,
+        pen.extra_letters,
     );
     let eroded_length = metrics.nib_length - 2.0 * metrics.rim;
     let eroded_thickness = (metrics.nib_thickness - 2.0 * metrics.rim).max(0.0);
@@ -441,9 +478,9 @@ impl GlyphRings {
     pub fn new(min_d: f64) -> Self {
         let core_radius = core_radius(min_d);
         let annuli = glyph_ring_annuli(core_radius);
-        let ring = |annulus: Annulus, seed, border, interior| {
+        let ring = |annulus: Annulus, seed, pen, border, interior| {
             GlyphRing::new(
-                script_ring_glyphs(annulus, min_d, seed),
+                script_ring_glyphs(annulus, min_d, seed, pen),
                 annulus.mid_radius(),
                 border,
                 interior,
@@ -456,12 +493,14 @@ impl GlyphRings {
             gold: ring(
                 annuli[1],
                 script_glyphs::RING_SCRIPT_GOLD_SEED,
+                GLYPH_RING_GOLD_PEN,
                 GLYPH_RING_GOLD_BORDER_COLOR,
                 GLYPH_RING_GOLD_INTERIOR_COLOR,
             ),
             blue: ring(
                 annuli[3],
                 script_glyphs::RING_SCRIPT_BLUE_SEED,
+                GLYPH_RING_JS_PEN,
                 GLYPH_RING_BLUE_BORDER_COLOR,
                 GLYPH_RING_BLUE_INTERIOR_COLOR,
             ),
@@ -627,6 +666,23 @@ mod tests {
         }
     }
 
+    /// The gold ring as the JS writes it, to check the port against its
+    /// values.
+    fn js_gold_ring(min_d: f64) -> GlyphRing {
+        let annulus = glyph_ring_annuli(core_radius(min_d))[1];
+        GlyphRing::new(
+            script_ring_glyphs(
+                annulus,
+                min_d,
+                script_glyphs::RING_SCRIPT_GOLD_SEED,
+                GLYPH_RING_JS_PEN,
+            ),
+            annulus.mid_radius(),
+            GLYPH_RING_GOLD_BORDER_COLOR,
+            GLYPH_RING_GOLD_INTERIOR_COLOR,
+        )
+    }
+
     #[test]
     fn annuli_and_mini_metrics_match_glyph_rings_js() {
         let expect = |r: f64, radii: [(f64, f64); 4]| {
@@ -680,7 +736,7 @@ mod tests {
     #[test]
     fn script_ring_metrics_match_build_script_ring_sprites() {
         let annuli = glyph_ring_annuli(core_radius(240.0));
-        let gold = script_ring_metrics(annuli[1], 240.0);
+        let gold = script_ring_metrics(annuli[1], 240.0, GLYPH_RING_JS_PEN);
         close(gold.margin, 0.7252475284924067);
         close(gold.target_height, 7.622814448409557);
         close(gold.nib_length, 1.5245628896819114);
@@ -693,7 +749,7 @@ mod tests {
         close(gold.letter_gap, 0.6098251558727645);
         close(gold.word_space, 4.0);
         assert_eq!(gold.max_glyphs, 100);
-        let blue = script_ring_metrics(annuli[3], 240.0);
+        let blue = script_ring_metrics(annuli[3], 240.0, GLYPH_RING_JS_PEN);
         close(blue.target_height, 13.671687452005798);
         close(blue.nib_length, 2.7343374904011597);
         close(blue.reach.0, 1.4067072906945937);
@@ -707,7 +763,7 @@ mod tests {
     #[test]
     fn rings_lay_out_the_js_glyphs() {
         let rings = GlyphRings::new(240.0);
-        let gold = &rings.gold;
+        let gold = &js_gold_ring(240.0);
         assert_eq!(gold.glyphs.len(), 50);
         close(gold.radius, 42.34211102517371);
         let angles: Vec<f64> = [0, 1, 5, 7, 49]
@@ -844,9 +900,9 @@ mod tests {
         );
         // At 320 px the gold punch is a 0.04 px sliver: the glyphs stay all
         // border, as they look in the JS.
-        let rings = GlyphRings::new(320.0);
-        assert!(rings.gold.interior.is_empty());
-        for glyph in &rings.gold.glyphs {
+        let gold = js_gold_ring(320.0);
+        assert!(gold.interior.is_empty());
+        for glyph in &gold.glyphs {
             assert!(
                 glyph
                     .punch
@@ -855,6 +911,33 @@ mod tests {
             );
             assert_eq!(glyph.border, glyph.outline);
         }
+    }
+
+    /// The Companion shows the scene at 200 px in a sidebar of the default
+    /// width, and up to that size in narrower ones.
+    #[test]
+    fn the_gold_letters_stay_open_at_the_companion_size() {
+        let min_d = 200.0;
+        let annulus = glyph_ring_annuli(core_radius(min_d))[1];
+        // The clear space between two neighbouring stems, on screen.
+        let counter = |pen| {
+            let metrics = script_ring_metrics(annulus, min_d, pen);
+            let pitch = script_glyphs::RING_SCRIPT_STEM_PITCH * metrics.scale;
+            (pitch - 2.0 * metrics.reach.0) * MINI_SCENE_ZOOM
+        };
+        assert!(counter(GLYPH_RING_JS_PEN) < 0.0);
+        assert!(counter(GLYPH_RING_GOLD_PEN) > 1.0);
+
+        let gold = GlyphRings::new(min_d).gold;
+        let metrics = script_ring_metrics(annulus, min_d, GLYPH_RING_GOLD_PEN);
+        for pair in gold.glyphs.windows(2) {
+            let arc = (pair[1].ring_angle - pair[0].ring_angle) * metrics.radius;
+            let gap = arc - (pair[0].width + pair[1].width) / 2.0;
+            assert!(gap > metrics.letter_gap - 1e-9, "{gap}");
+        }
+        // Still solid gold, with no translucent interior.
+        assert!(gold.interior.is_empty());
+        assert!(gold.glyphs.iter().all(|g| g.border == g.outline));
     }
 
     fn strictly_inside(polygon: &[ScenePoint], p: ScenePoint) -> bool {
@@ -870,13 +953,13 @@ mod tests {
 
     #[test]
     fn glyph_counts_follow_the_short_side() {
-        let rings = GlyphRings::new(288.0);
-        assert_eq!((rings.gold.glyphs.len(), rings.blue.glyphs.len()), (51, 42));
-        close(rings.gold.glyphs[0].ring_angle, 0.09387184418713658);
+        let (gold, rings) = (js_gold_ring(288.0), GlyphRings::new(288.0));
+        assert_eq!((gold.glyphs.len(), rings.blue.glyphs.len()), (51, 42));
+        close(gold.glyphs[0].ring_angle, 0.09387184418713658);
         close(rings.blue.glyphs[2].ring_angle, 0.5193509651169953);
-        let rings = GlyphRings::new(320.0);
-        assert_eq!((rings.gold.glyphs.len(), rings.blue.glyphs.len()), (51, 42));
-        close(rings.gold.glyphs[5].ring_angle, 0.7370066256981095);
+        let (gold, rings) = (js_gold_ring(320.0), GlyphRings::new(320.0));
+        assert_eq!((gold.glyphs.len(), rings.blue.glyphs.len()), (51, 42));
+        close(gold.glyphs[5].ring_angle, 0.7370066256981095);
         close(rings.blue.glyphs[5].ring_angle, 1.0195668479730329);
     }
 
@@ -933,7 +1016,9 @@ mod tests {
                 ],
             ),
         ] {
-            let rings = GlyphRings::new(f64::min(width, height));
+            let min_d = f64::min(width, height);
+            let mut rings = GlyphRings::new(min_d);
+            rings.gold = js_gold_ring(min_d);
             let mut builder = FrameBuilder::new(
                 width as f32,
                 height as f32,
