@@ -718,6 +718,7 @@ crate::app::shortcuts::define_shortcuts! {
     ("Workspaces & tabs", "Go to last workspace", command("ctrl-cmd-9", "alt-9"), GoToWorkspace9, None),
     // Focus chords. Off macOS never bind plain ctrl-letter globally:
     // ctrl-l is the terminal's clear screen.
+    ("Navigation", "Command center", command("cmd-shift-h", "ctrl-shift-h"), workspace::ShowCommandCenter, None),
     ("Navigation", "Focus composer", command("cmd-l", "ctrl-shift-l"), FocusComposer, None),
     ("Navigation", "Focus Files", command("cmd-shift-b", "ctrl-shift-b"), FocusFiles, None),
     ("Navigation", "Focus Changes", command("cmd-shift-g", "ctrl-shift-g"), FocusChanges, None),
@@ -732,7 +733,7 @@ crate::app::shortcuts::define_shortcuts! {
     // The composer's mic toggle, while the composer has the keyboard (the
     // handler keeps the keys for any other focus). Clear of the ctrl-space
     // leader: shift makes it another chord.
-    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
+    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some("GentleSession || GentleCommandCenter")),
     // While browsing an agent's code blocks (the leader then `e`): the
     // labelled key last, so hints show it before its alternatives.
     ("Agents", "", "k", session::PrevCodeBlock, Some(session::CODE_NAV)),
@@ -1988,31 +1989,29 @@ mod tests {
         use gpui::{KeyContext, Keystroke};
         use gpui_kit::Action as _;
 
-        use crate::features::session;
+        use crate::features::{command_center, session};
 
         cx.update(gpui_kit::init);
         cx.update(|cx| bind_keys_from(keymap::Keymap::default(), cx));
-        let in_agent = [
-            KeyContext::parse("GentleWorkspace").unwrap(),
-            KeyContext::parse(session::CONTEXT).unwrap(),
-        ];
-        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str| {
+        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str, context| {
             let input = [Keystroke::parse(keys).unwrap()];
+            let at = ["GentleWorkspace", context].map(|it| KeyContext::parse(it).unwrap());
             cx.update(|cx| {
                 cx.key_bindings()
                     .borrow()
-                    .bindings_for_input(&input, &in_agent)
+                    .bindings_for_input(&input, &at)
                     .0
                     .iter()
                     .map(|b| b.action().name().to_string())
                     .collect::<Vec<_>>()
             })
         };
-        assert_eq!(
-            resolve(cx, "ctrl-shift-space"),
-            [session::ToggleVoice.name()]
-        );
-        // The leader is plain ctrl-space: the toggle never starts it.
-        assert!(!resolve(cx, "ctrl-space").contains(&session::ToggleVoice.name().to_string()));
+        let toggle = session::ToggleVoice.name().to_string();
+        for context in [session::CONTEXT, command_center::CONTEXT] {
+            let bound = resolve(cx, "ctrl-shift-space", context);
+            assert_eq!(bound, [toggle.as_str()], "{context}");
+            // The leader is plain ctrl-space: the toggle never starts it.
+            assert!(!resolve(cx, "ctrl-space", context).contains(&toggle));
+        }
     }
 }

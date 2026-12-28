@@ -608,7 +608,7 @@ impl Workspace {
                 .get(&id)
                 .map_or_else(AlertSignals::default, |pane| AlertSignals {
                     failures: pane.failures,
-                    waiting: pane.needs_you,
+                    waiting: pane.asked,
                 });
             (id, signals)
         });
@@ -977,7 +977,7 @@ mod tests {
 
             // Its time is up: a decision now shows the warning.
             let up = t0 + std::time::Duration::from_secs(6);
-            ws.panes.get_mut(&first).unwrap().needs_you = true;
+            ws.panes.get_mut(&first).unwrap().asked = true;
             assert_eq!(
                 ws.follow_ciel_alert(up),
                 Some(AlertChange::Show(Alert::Warning))
@@ -996,7 +996,7 @@ mod tests {
                 ws.follow_ciel_alert(up),
                 Some(AlertChange::Show(Alert::Warning))
             );
-            ws.panes.get_mut(&first).unwrap().needs_you = false;
+            ws.panes.get_mut(&first).unwrap().asked = false;
             assert_eq!(ws.follow_ciel_alert(up), Some(AlertChange::Hide));
         });
     }
@@ -1012,7 +1012,7 @@ mod tests {
         fn signals(pane: &Pane) -> AlertSignals {
             AlertSignals {
                 failures: pane.failures,
-                waiting: pane.needs_you,
+                waiting: pane.asked,
             }
         }
         let space = Space::new("A".into(), std::env::temp_dir());
@@ -1033,7 +1033,7 @@ mod tests {
             pane.follow_alerts(was, t0, cx);
             let pane = ws.panes.get_mut(&shown).unwrap();
             let was = signals(pane);
-            pane.needs_you = true;
+            pane.asked = true;
             pane.follow_alerts(was, t0, cx);
             assert_eq!(take_sounds_queued_for_test(), ["failed.wav", "warning.ogg"]);
 
@@ -1831,7 +1831,7 @@ mod tests {
             // page, no still.
             ws.panes.get_mut(&pane).unwrap().failures = 1;
             ws.sync_ciel(true, false, window, cx);
-            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.panes.get_mut(&pane).unwrap().asked = true;
             ws.sync_ciel(true, true, window, cx);
             let same = ws.ciel_native().expect("still shown");
             assert_eq!(same.entity_id(), scene.entity_id());
@@ -1893,7 +1893,7 @@ mod tests {
 
             // A decision waits: the warning, for an hour; no sound imported
             // for it, so none plays.
-            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.panes.get_mut(&pane).unwrap().asked = true;
             ws.sync_ciel(true, false, window, cx);
             let warning = shown(ws, cx).expect("the warning");
             assert_eq!(warning.kind, AlertKind::Warning);
@@ -1901,13 +1901,13 @@ mod tests {
             assert!(crate::features::ciel::take_sounds_played_for_test(cx).is_empty());
 
             // Answered: it goes at once.
-            ws.panes.get_mut(&pane).unwrap().needs_you = false;
+            ws.panes.get_mut(&pane).unwrap().asked = false;
             ws.sync_ciel(true, false, window, cx);
             assert_eq!(shown(ws, cx), None, "answered");
 
             // Waiting again, then a tool fails: the failure replaces the
             // warning, for five seconds, and its imported sound plays once.
-            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.panes.get_mut(&pane).unwrap().asked = true;
             ws.sync_ciel(true, false, window, cx);
             assert_eq!(shown(ws, cx).unwrap().kind, AlertKind::Warning);
             ws.panes.get_mut(&pane).unwrap().failures = 1;
@@ -1950,7 +1950,7 @@ mod tests {
         assert!(cx.debug_bounds(ALERT).is_none(), "no alert");
         workspace.update_in(&mut cx, |ws, window, cx| {
             let pane = file_tab(ws, "a.txt", window, cx);
-            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.panes.get_mut(&pane).unwrap().asked = true;
             cx.notify();
         });
         redraw(&mut cx);
@@ -2158,7 +2158,7 @@ mod tests {
             failed.failures = 1;
             failed.failed_at = now.checked_sub(Duration::from_secs(6));
             let waits = ws.panes.get_mut(&b).unwrap();
-            waits.needs_you = true;
+            waits.asked = true;
             waits.waiting_since = Some(now);
             cx.notify();
         });
@@ -2273,7 +2273,7 @@ mod tests {
 
         // An alert during the hold: over the held scene at once.
         workspace.update(&mut cx, |ws, cx| {
-            ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            ws.panes.get_mut(&pane).unwrap().asked = true;
             cx.notify();
         });
         redraw(&mut cx);

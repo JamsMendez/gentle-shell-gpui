@@ -32,14 +32,14 @@ use crate::features::profiles::{ProfilesEvent, ProfilesView, session_models};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
-use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView};
+use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView, resolved_open_paths};
 use crate::features::settings::{SettingsEvent, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
-    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, ToolPlacement,
+    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedMessage, SavedPane, SavedRecipient,
+    SavedState, SavedTab, SavedWorkspace, TabLayout, ToolPlacement,
 };
 use crate::shared::language;
 use crate::shared::pane::{
@@ -50,9 +50,12 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+mod all_sessions;
 mod badge;
 mod browser_pane;
+mod close_session;
 mod closed;
+mod command_center;
 mod commands;
 mod continue_last;
 mod floating_terminal;
@@ -78,6 +81,9 @@ mod tab_panel;
 mod tabs;
 mod view;
 mod which_key;
+
+pub(crate) use all_sessions::SessionKey;
+pub(crate) use tab_panel::keyed_menu_item;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
@@ -117,6 +123,7 @@ actions!(
         ToggleCompactSidebar,
         ToggleTitleBar,
         BrowseTabs,
+        ShowCommandCenter,
         OpenProviders,
         OpenSessions,
         OpenPalette,
@@ -231,6 +238,8 @@ struct Pane {
     failures: u64,
     /// An agent waits on a dialog only you can answer.
     needs_you: bool,
+    /// The same as last known, also while its session is out of reach.
+    asked: bool,
     /// When its agent's last tool failure came in, for its own scene's
     /// alert ([`Pane::ciel_alert`]).
     failed_at: Option<std::time::Instant>,
@@ -277,11 +286,12 @@ impl Pane {
         view.read(cx).machine_folder().cloned()
     }
 
-    /// Re-read the title and activity; whether any changed.
+    /// Re-read the title and activity; whether any changed. The Companion's
+    /// alerts go by `asked`, so a reconnection doesn't sound a question again.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let before = gentle_core::ciel::AlertSignals {
             failures: self.failures,
-            waiting: self.needs_you,
+            waiting: self.asked,
         };
         let changed = self.read_chrome(cx);
         self.follow_alerts(before, std::time::Instant::now(), cx);
@@ -302,7 +312,7 @@ impl Pane {
         use gentle_core::ciel::{Alert, AlertSignals, Placement};
         let signals = AlertSignals {
             failures: self.failures,
-            waiting: self.needs_you,
+            waiting: self.asked,
         };
         let mut sounds = gentle_core::ciel::alert_sounds(before, signals);
         if self
@@ -337,7 +347,7 @@ impl Pane {
         let ago = self.failed_at.map(|at| {
             u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
         });
-        match gentle_core::ciel::pane_alert(ago, self.needs_you)? {
+        match gentle_core::ciel::pane_alert(ago, self.asked)? {
             Alert::Failed => self.failed_at.map(|at| (Alert::Failed, at)),
             Alert::Warning => Some((Alert::Warning, self.waiting_since.unwrap_or(now))),
         }
@@ -346,15 +356,20 @@ impl Pane {
     /// Re-read the title and activity; whether any changed.
     fn read_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
+        let asked = self.asked;
         let (running, scene, failures, needs_you, todo) = self.session.as_ref().map_or(
             (false, gentle_core::ciel::Scene::Idle, 0, false, None),
             |s| {
                 let s = s.read(cx);
+                let reached = !s.out_of_reach(cx);
+                if reached {
+                    self.asked = s.needs_you();
+                }
                 (
                     s.is_running(),
                     s.ciel_scene(),
                     s.tool_failures(),
-                    s.needs_you(),
+                    s.needs_you() && reached,
                     s.todo_brief(cx),
                 )
             },
@@ -364,6 +379,7 @@ impl Pane {
             || scene != self.scene
             || failures != self.failures
             || needs_you != self.needs_you
+            || asked != self.asked
             || todo != self.todo;
         self.title = title;
         self.running = running;
@@ -374,7 +390,7 @@ impl Pane {
         changed
     }
 
-    /// Work out `done_unseen` anew; whether it changed. An agent known to
+    /// Work out `done_unseen` anew; whether it changed. A session known to
     /// have failed has no success to report, however its failure ends: only
     /// a run it finishes later does.
     fn sync_mark(&mut self, cx: &App) -> bool {
@@ -383,7 +399,7 @@ impl Pane {
         };
         let session = session.read(cx);
         let (run, finished_in) = session.last_finished();
-        if session.own_agent_failed() || session.listed_failed(cx) {
+        if session.failed(cx) {
             self.seen_run = run;
         }
         let done_unseen = self.seen_run != run && finished_in == session.conversation();
@@ -712,6 +728,15 @@ pub struct Workspace {
     current: usize,
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
+    /// When the Command center went on screen, while it is there
+    /// ([`Self::show_command_center`]). Never saved: every launch shows it.
+    home: Option<std::time::Instant>,
+    /// Its screen, made the first time it shows and kept: what is chosen and
+    /// written there outlives leaving it.
+    command_center: Option<(
+        Entity<crate::features::command_center::CommandCenter>,
+        Subscription,
+    )>,
     overlay: Option<(Overlay, Subscription)>,
     floating_terminal: Option<floating_terminal::FloatingTerminal>,
     /// Agent panes last told their web views may show (see
@@ -869,11 +894,17 @@ impl Workspace {
     /// A screen's field that took the keyboard can vanish when it closes
     /// (Profiles' model search when its picker closes, its name field):
     /// nothing in the window has focus then, so the screen's own handle takes
-    /// the keyboard back and Esc still reaches CloseOverlay.
+    /// the keyboard back and Esc still reaches CloseOverlay. So can the
+    /// Command center's answer field, when its question goes.
     fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.on_focus_lost(window, |this, window, cx| {
             if this.overlay.is_some() {
                 this.focus.focus(window, cx);
+            } else if this.home.is_some() && this.selected_machine.is_none() {
+                this.focus_active(window, cx);
+                // Focus moved from here draws nothing by itself, and a field
+                // takes text only once it is drawn with it.
+                window.defer(cx, |window, _| window.refresh());
             }
         })
     }
@@ -926,7 +957,10 @@ impl Workspace {
                 // on to Pi before the exit closes its stdin (GPUI caps it).
                 let mut signalled = false;
                 for session in this.sessions() {
-                    signalled |= session.read(cx).shutdown_backend();
+                    signalled |= session.update(cx, |session, _| {
+                        session.close_lent_voice();
+                        session.shutdown_backend()
+                    });
                 }
                 let settle =
                     signalled.then(|| cx.background_executor().timer(Duration::from_millis(100)));
@@ -1014,6 +1048,8 @@ impl Workspace {
             next_id: 0,
             tab_stamps: HashMap::new(),
             last_stamp: 0,
+            home: None,
+            command_center: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),
@@ -1115,6 +1151,7 @@ impl Workspace {
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
         }
+        this.restore_unsent(saved.command_center, window, cx);
         this.show_launch(folder, prompt, window, cx);
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
@@ -1568,6 +1605,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The Command center gives way only to an agent that takes the text.
+        let takes = |space: &Space| space.tabs.iter().any(|tab| self.tab_has_agent(tab));
+        if self.home.is_some() && !self.space().is_some_and(takes) {
+            return false;
+        }
+        self.leave_command_center(window, cx);
         self.ensure_agent_built(window, cx);
         let Some(session) = self.active_session() else {
             return false;
