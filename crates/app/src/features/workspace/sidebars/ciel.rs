@@ -371,7 +371,7 @@ impl Workspace {
                 // Decorative: a page that took the keyboard (macOS) gives it
                 // back to the app.
                 if surface.read(cx).has_keyboard() {
-                    crate::features::browser::reclaim_keyboard(window);
+                    crate::features::browser::reclaim_keyboard(window, cx);
                 }
             }
             None => {
