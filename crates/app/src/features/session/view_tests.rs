@@ -1678,6 +1678,73 @@ fn unchanged_answer_reuses_segment_plan_on_redraw(cx: &mut TestAppContext) {
     }
 }
 
+/// A subagent that outlives its agent's turn keeps the Ciel scene working,
+/// and the window hears when it starts and when it ends.
+#[gpui::test]
+fn the_ciel_scene_works_while_a_subagent_runs(cx: &mut TestAppContext) {
+    use gentle_core::ciel::Scene;
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let seen = changes.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if let super::SessionEvent::ChromeChanged = event {
+                seen.set(seen.get() + 1);
+            }
+        })
+    });
+    // It lists a running job too, which doesn't count.
+    seed(&view, &[], cx);
+    let mut seq = 1;
+    let mut feed = |agent: &str, status: &str| {
+        seq += 1;
+        let event = widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "agents_update",
+            "data": {"agents": [{
+                "id": "agent-1", "agent": agent, "status": status,
+                "model": "anthropic/claude-sonnet-4", "lastStep": "writing",
+                "usage": {"total": 10, "cost": 0.0},
+            }]},
+        }));
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Ui(event)], window, cx);
+        });
+        assert!(!view.read_with(cx, |view, _| view.is_running()));
+        view.read_with(cx, |view, _| view.ciel_scene())
+    };
+    assert_eq!(feed("worker", "completed"), Scene::Idle);
+    let before = changes.get();
+    assert_eq!(feed("worker", "running"), Scene::Processing);
+    assert_eq!(changes.get(), before + 1);
+    assert_eq!(feed("gentle-ai-explore", "running"), Scene::Explorer);
+    assert_eq!(changes.get(), before + 2);
+    assert_eq!(feed("gentle-ai-explore", "completed"), Scene::Idle);
+    assert_eq!(changes.get(), before + 3);
+}
+
+/// The activity widget still lists a helper as running after its agent died:
+/// the scene doesn't.
+#[gpui::test]
+fn the_ciel_scene_is_idle_once_the_agent_of_a_subagent_stopped(cx: &mut TestAppContext) {
+    use gentle_core::ciel::Scene;
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.activity.agents = gentle_core::activity::parse(&[
+            json!({"schema": "gentle-agents.activity/v1", "summary": {}, "tasks": [
+                {"summary": {"id": "t", "agent": "worker", "label": "Fix", "status": "running"}},
+            ]})
+            .to_string(),
+        ]);
+        assert_eq!(view.ciel_scene(), Scene::Processing);
+        view.backend.status = super::state::BackendStatus::Exited(None);
+        assert_eq!(view.helpers().len(), 1);
+        assert_eq!(view.ciel_scene(), Scene::Idle);
+    });
+}
+
 /// The Ciel scene follows the turn and its tools, and each change reaches
 /// the window as `ChromeChanged` (the sidebar redraws from it).
 #[gpui::test]

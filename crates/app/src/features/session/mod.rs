@@ -1040,11 +1040,22 @@ impl SessionView {
         self.transcript.running
     }
 
-    /// The Ciel scene this agent shows, from its turn and the tools it runs
-    /// ([`gentle_core::ciel::scene_for`]). A change emits
-    /// [`SessionEvent::ChromeChanged`].
+    /// The Ciel scene this agent shows, from its turn, the tools it runs and
+    /// the subagents still running ([`gentle_core::ciel::scene_for`]). A
+    /// change emits [`SessionEvent::ChromeChanged`].
     pub fn ciel_scene(&self) -> gentle_core::ciel::Scene {
-        gentle_core::ciel::scene_for(&gentle_core::ciel::AgentActivity::of(&self.transcript))
+        // The activity widget keeps a helper as running when its agent dies.
+        let helpers = if self.stopped() {
+            Vec::new()
+        } else {
+            self.helpers()
+        };
+        let running = helpers
+            .iter()
+            .filter(|helper| helper.status() == "running")
+            .map(|helper| helper.agent());
+        let activity = gentle_core::ciel::AgentActivity::of(&self.transcript);
+        gentle_core::ciel::scene_for(&activity.with_subagents(running))
     }
 
     /// How many of this agent's tool calls failed as they ran, for the

@@ -14,11 +14,12 @@ use std::borrow::Cow;
 /// A scene the sidebar can show ([`scene_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scene {
-    /// The agent's turn runs (the model writes, or runs other tools).
+    /// The agent's turn runs (the model writes, or runs other tools), or
+    /// subagents still work after it.
     Processing,
     /// The agent runs read-only tools or explores.
     Explorer,
-    /// The agent waits.
+    /// The agent waits, with no subagent running.
     Idle,
     /// The model reasons: a thinking block streams. Native only: it has no
     /// page, and the web view shows Processing's for it ([`Scene::page`]).
@@ -209,14 +210,17 @@ pub fn companion_caption<'a>(saved: Option<&'a str>, default: &'a str) -> &'a st
 
 /// What an agent tab is doing, as far as its scene cares: whether its turn
 /// runs, how many of the tool calls still running only explore
-/// ([`is_exploring_tool`]), and whether the model is inside a reasoning
-/// (thinking) block.
+/// ([`is_exploring_tool`]), whether the model is inside a reasoning
+/// (thinking) block, and how many of its subagents run and how many of those
+/// only explore ([`is_exploring_agent`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AgentActivity {
     pub turn_running: bool,
     pub running_tools: usize,
     pub exploring_tools: usize,
     pub reasoning: bool,
+    pub running_subagents: usize,
+    pub exploring_subagents: usize,
 }
 
 impl AgentActivity {
@@ -231,6 +235,9 @@ impl AgentActivity {
     /// message ends. A provider or model that sends no thinking events never
     /// reasons here; one that streams reasoning back into an earlier block
     /// after text began (`openai-completions` may) reads as writing.
+    ///
+    /// A conversation doesn't say which subagents still run (one in the
+    /// background outlives its call): [`Self::with_subagents`] adds them.
     pub fn of(transcript: &crate::transcript::Transcript) -> Self {
         use crate::transcript::{Block, Item, ToolStatus};
         let reasoning = transcript
@@ -273,10 +280,24 @@ impl AgentActivity {
         }
         activity
     }
+
+    /// This activity with the subagents that run now, by their agent's name.
+    pub fn with_subagents<'a>(mut self, running: impl IntoIterator<Item = &'a str>) -> Self {
+        for agent in running {
+            self.running_subagents += 1;
+            if is_exploring_agent(agent) {
+                self.exploring_subagents += 1;
+            }
+        }
+        self
+    }
 }
 
-/// The scene an agent shows: [`Scene::Idle`] while it waits (no turn runs,
-/// which includes a backend that is not running or exited);
+/// The scene an agent shows: [`Scene::Idle`] while it waits (neither a turn
+/// nor a subagent runs, which includes a backend that is not running or
+/// exited); with its turn over and subagents still running,
+/// [`Scene::Explorer`] when they all only explore and [`Scene::Processing`]
+/// otherwise;
 /// [`Scene::Explorer`] while its turn runs only exploring tools (at least
 /// one, every one [`is_exploring_tool`]); [`Scene::Processing`] while it
 /// runs any other tool; with no tool running, [`Scene::Raphael`] while the
@@ -284,7 +305,13 @@ impl AgentActivity {
 /// or a tool call). A running tool wins over a reasoning block.
 pub fn scene_for(activity: &AgentActivity) -> Scene {
     if !activity.turn_running {
-        Scene::Idle
+        if activity.running_subagents == 0 {
+            Scene::Idle
+        } else if activity.exploring_subagents == activity.running_subagents {
+            Scene::Explorer
+        } else {
+            Scene::Processing
+        }
     } else if activity.running_tools > 0 {
         if activity.exploring_tools == activity.running_tools {
             Scene::Explorer
@@ -305,11 +332,15 @@ pub fn is_exploring_tool(name: &str, args: &serde_json::Value) -> bool {
     let name = name.rsplit("__").next().unwrap_or(name);
     match name {
         "read" | "grep" | "find" | "ls" => true,
-        "subagent_run" => args["agent"]
-            .as_str()
-            .is_some_and(|agent| agent.to_ascii_lowercase().contains("explore")),
+        "subagent_run" => args["agent"].as_str().is_some_and(is_exploring_agent),
         _ => false,
     }
+}
+
+/// Whether a subagent's `agent` names an explorer (`explore`,
+/// `gentle-ai-explore`).
+fn is_exploring_agent(agent: &str) -> bool {
+    agent.to_ascii_lowercase().contains("explore")
 }
 
 /// The folder every scene shares (alert overlay, fonts, host stylesheet).
@@ -1682,7 +1713,7 @@ mod tests {
             turn_running: true,
             running_tools: 2,
             exploring_tools: 2,
-            reasoning: false,
+            ..idle
         };
         assert_eq!(scene_for(&exploring), Scene::Explorer);
         let mixed = AgentActivity {
@@ -1696,6 +1727,26 @@ mod tests {
             ..exploring
         };
         assert_eq!(scene_for(&stale), Scene::Idle);
+    }
+
+    #[test]
+    fn subagents_that_outlive_the_turn_keep_the_scene_working() {
+        let waiting = AgentActivity::default();
+        let scene = |agents: &[&str]| scene_for(&waiting.with_subagents(agents.iter().copied()));
+        assert_eq!(scene(&[]), Scene::Idle);
+        assert_eq!(scene(&["gentle-ai-worker"]), Scene::Processing);
+        assert_eq!(scene(&["gentle-ai-explore", "Explore"]), Scene::Explorer);
+        assert_eq!(scene(&["explore", "worker"]), Scene::Processing);
+        // The agent's own turn decides while it runs.
+        let reasoning = AgentActivity {
+            turn_running: true,
+            reasoning: true,
+            ..waiting
+        };
+        assert_eq!(
+            scene_for(&reasoning.with_subagents(["worker"])),
+            Scene::Raphael
+        );
     }
 
     #[test]
@@ -2209,7 +2260,7 @@ mod tests {
             turn_running: true,
             running_tools: 1,
             exploring_tools: 0,
-            reasoning: false,
+            ..waiting
         };
         assert_eq!(native_scene(scene_for(&working)), NativeScene::Processing);
         let reasoning = AgentActivity {
@@ -2222,7 +2273,7 @@ mod tests {
             turn_running: true,
             running_tools: 1,
             exploring_tools: 1,
-            reasoning: true,
+            ..reasoning
         };
         assert_eq!(native_scene(scene_for(&exploring)), NativeScene::Explorer);
     }

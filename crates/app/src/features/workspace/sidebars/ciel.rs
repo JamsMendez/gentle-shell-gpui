@@ -34,7 +34,8 @@
 //! scene (`features::ciel::NativeView`) in the page's place, in the same
 //! place and size: the one `native_scene` picks for the scene above (Idle
 //! while the agent waits, Explorer while it only runs read-only tools,
-//! Raphael while the model reasons, Processing for the rest of its turn),
+//! Raphael while the model reasons, Processing for the rest of its turn and
+//! while subagents still work after it),
 //! a new view when it changes, the last one's images dropped. A scene
 //! stays at least `SCENE_HOLD_MS` (1 s; [`HeldScene`]): a change asked for
 //! sooner keeps the shown view, and a timer redraws when the hold ends so
