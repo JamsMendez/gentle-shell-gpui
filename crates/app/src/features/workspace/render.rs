@@ -417,9 +417,6 @@ impl Render for Workspace {
             }
         }
         let covered = self.covered(agents_session.is_some(), window, cx);
-        // Toasts draw over the pages as well; they don't end pane mode or
-        // the leader guide, so they only count for the native views.
-        let pages_covered = covered || !window.notifications(cx).is_empty();
         let home_hides_devices = self.home_hides_devices(cx);
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
@@ -487,10 +484,10 @@ impl Render for Workspace {
             }
             gentle_core::ciel::Placement::Off => (false, false),
         };
-        self.sync_ciel(ciel_listed, pages_covered || ciel_moving, window, cx);
+        self.sync_ciel(ciel_listed, covered || ciel_moving, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = pages_covered
+            let concealed = covered
                 || home_hides_devices
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
@@ -499,7 +496,7 @@ impl Render for Workspace {
         });
         let workspace = cx.entity().downgrade();
         self.sync_web_views(
-            pages_covered || active_overlay.is_some() || maximized_id.is_some(),
+            covered || active_overlay.is_some() || maximized_id.is_some(),
             cx,
         );
         let (devices_docked, devices_floating, devices_overlay) = {
@@ -714,7 +711,7 @@ impl Render for Workspace {
                         move |_, _, _, cx| {
                             let _ = workspace.update(cx, |this, cx| {
                                 this.set_stages_covered(
-                                    pages_covered,
+                                    covered,
                                     active_overlay,
                                     maximized_id,
                                     browser_pane_zoom,

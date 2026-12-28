@@ -12,7 +12,7 @@
 //! covers it.
 //!
 //! The native view draws above GPUI, so it steps aside while anything
-//! covers the window (screens, dialogs, menus, popovers, drags, toasts),
+//! covers the window (screens, dialogs, menus, popovers, drags),
 //! while its sidebar slides, and while a measured tooltip or a floating
 //! browser card overlaps it; in the task panel, also while the composer's
 //! menus and prompts reach it or a sidebar or a maximized card covers the
@@ -1523,14 +1523,12 @@ mod tests {
 
     const STILL: &str = crate::features::ciel::STILL_SELECTOR;
 
-    /// Cover the window with a toast, as anything that covers it does.
+    /// Cover the window with a dialog, as anything that covers it does (a
+    /// toast doesn't: a page gives way to it by itself).
     fn cover(cx: &mut VisualTestContext) {
         use gpui_kit::component::WindowExt as _;
         cx.update(|window, cx| {
-            window.push_notification(
-                gpui_kit::component::notification::Notification::info("covered"),
-                cx,
-            );
+            window.open_dialog(cx, |dialog, _, _| dialog.title("covered"));
         });
     }
 
@@ -1557,7 +1555,7 @@ mod tests {
         assert!(cx.debug_bounds(LEFT).is_some(), "the block keeps its place");
         assert!(cx.debug_bounds(STILL).is_none());
 
-        // With a still: drawn where the page was, under the toast.
+        // With a still: drawn where the page was, under the dialog.
         workspace.update(&mut cx, |ws, cx| {
             ws.set_ciel_still(still());
             cx.notify();
