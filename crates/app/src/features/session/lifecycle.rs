@@ -16,7 +16,7 @@ use pi_rpc::desktop_rpc::DesktopMethod;
 
 use super::command_center::Refused;
 use super::state::desktop::permission::Report;
-use super::state::{BackendStatus, Link, Preload, Preloaded, Provisional};
+use super::state::{BackendStatus, Link, ModelsReload, Preload, Preloaded, Provisional};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
 use super::{SessionEvent, SessionView, attachments};
@@ -97,7 +97,7 @@ impl SessionView {
         if !self.backend.started || self.asleep {
             return;
         }
-        if self.transcript.items.is_empty() {
+        if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = language::text(cx, "session.lifecycle.reload_models");
@@ -137,6 +137,69 @@ impl SessionView {
             Settled::Restart => {
                 self.in_window(cx, |this, window, cx| this.reload_models(window, cx))
             }
+        }
+    }
+
+    /// The model picker opened: the agent reads its `models.json` again, as
+    /// Pi's own `/model` does, and the list follows. Until then, and with a
+    /// Shell that can't, the picker shows the last list.
+    pub(super) fn want_models_reload(&mut self, cx: &mut Context<Self>) {
+        self.settle_models_reload(cx);
+        match &mut self.models.reload {
+            ModelsReload::Asked { again, .. } => *again = true,
+            reload => *reload = ModelsReload::Wanted,
+        }
+        self.sync_models_reload(cx);
+    }
+
+    /// Ask for the reload the open picker wants, once the channel is free and
+    /// the agent idle. Pi rebuilds its providers from the file: a turn whose
+    /// provider was renamed there, or caught the file half-written, would
+    /// fail at its next request. Never left in the queue, where a turn could
+    /// start before it goes out.
+    pub(super) fn sync_models_reload(&mut self, cx: &mut Context<Self>) {
+        if self.models.reload != ModelsReload::Wanted || !self.asks_on_its_own() {
+            return;
+        }
+        if !self.live.model_picker {
+            self.models.reload = ModelsReload::Idle;
+            return;
+        }
+        if self.busy() || self.usage.compacting {
+            return;
+        }
+        match self.read_support(DesktopMethod::ReloadCredentials) {
+            ReadSupport::NotReady => {}
+            ReadSupport::Legacy => self.models.reload = ModelsReload::Idle,
+            ReadSupport::Rpc if self.desktop.reads_free() => {
+                self.models.reload = self
+                    .desktop
+                    .reads_enqueue(ReadRequest::ReloadCredentials)
+                    .map_or(ModelsReload::Idle, |ticket| ModelsReload::Asked {
+                        ticket,
+                        again: false,
+                    });
+                self.sync_reads(cx);
+            }
+            ReadSupport::Rpc => {}
+        }
+    }
+
+    /// The picker's reload, once it answered: read the list again. One that
+    /// failed leaves the list as it was, and the tab running.
+    pub(super) fn settle_models_reload(&mut self, cx: &mut Context<Self>) {
+        let ModelsReload::Asked { ticket, again } = self.models.reload else {
+            return;
+        };
+        let Some(outcome) = self.take_read(ticket) else {
+            return;
+        };
+        self.models.reload = match again {
+            true => ModelsReload::Wanted,
+            false => ModelsReload::Idle,
+        };
+        if credentials_settled(&outcome) == Settled::Reloaded {
+            self.refresh_models(cx);
         }
     }
 
@@ -188,6 +251,9 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.launching_session = None;
         self.restored_title = None;
+        // So does a name given here the old folder's agent never took.
+        self.pending_name.forget();
+        self.pending_answer = None;
         if self.backend.started {
             self.start(window, cx);
         } else {
@@ -320,7 +386,7 @@ impl SessionView {
     /// `/reload`: a fresh backend on the same conversation (picks up new
     /// extensions and settings); mid-turn it waits for the turn to end.
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             let note = language::text(cx, "session.lifecycle.reload");
             self.note(note, cx);
@@ -376,7 +442,7 @@ impl SessionView {
         }
         if !self.backend.started {
             // A tab not started yet starts in the saved mode anyway.
-        } else if self.transcript.items.is_empty() {
+        } else if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = mode_switch(cx, mode);
@@ -419,13 +485,27 @@ impl SessionView {
     /// Restart the backend on the same conversation now, or, mid-turn or with
     /// a dialog open, once that settles (`waiting` tells the user).
     fn restart_when_idle(&mut self, waiting: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             self.transcript.notice(NoticeLevel::Info, waiting.into());
             cx.notify();
         } else {
             self.restart_backend(window, cx);
         }
+    }
+
+    /// Restart the backend if it waits for a turn or a dialog that is over;
+    /// whether it did.
+    pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let due = self.restart_due();
+        if due {
+            self.restart_backend(window, cx);
+        }
+        due
+    }
+
+    pub(super) fn restart_due(&self) -> bool {
+        self.backend.restart_pending && !self.in_turn() && self.extension.dialogs.is_empty()
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -444,6 +524,20 @@ impl SessionView {
         };
         link.shutdown(Duration::from_secs(3));
         true
+    }
+
+    /// The backend is gone: a switch asked of it is never answered, and the
+    /// tab is still on the conversation it was leaving, counted again as that
+    /// one. A name given meanwhile is that one's too when `keep_name` (the
+    /// tab stays there, as when a switch fails), sent once the next backend
+    /// is up.
+    pub(super) fn drop_pending_switches(&mut self, keep_name: bool) {
+        let asked = self.identity.current();
+        self.identity.backend_gone();
+        let stays = self.identity.current();
+        if keep_name && asked != stays {
+            self.pending_name.move_to(asked, stays);
+        }
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -469,7 +563,24 @@ impl SessionView {
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
         self.backend.opening = false;
-        self.identity.backend_gone();
+        // Launched on the conversation the old backend was yet to go to, the
+        // tab is on it from here on: a name given meanwhile is its, and one
+        // still on its way to the conversation left isn't. A tab of another
+        // machine learns from its snapshot which one it is on.
+        if self.remote.is_none()
+            && let Some((asked, file)) = &self.opening
+            && self.backend.pending_session.as_ref() == Some(file)
+        {
+            self.identity.answered(*asked, true);
+        }
+        // A name given during a switch the old backend never answered is the
+        // conversation left's too when this start resumes it; one that asks
+        // for the switch again leaves the name waiting for where it goes.
+        let resumes = self.backend.pending_session == self.session_file();
+        self.drop_pending_switches(resumes);
+        // Whoever waits for the replaced agent to take a name is let go; the
+        // name itself goes to the next one.
+        self.pending_answer = None;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -790,6 +901,7 @@ impl SessionView {
         if matches!(self.backend.status, BackendStatus::Ready(Link::Remote(_))) {
             self.awaiting_workspace_snapshot = true;
             self.remote_shown = None;
+            self.remote_start = None;
             return;
         }
         self.sync_genui_mode(cx);
@@ -814,6 +926,9 @@ impl SessionView {
 
     pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
         self.open_pending_session(cx);
+        // After the switch, which it waits for, and before the message: a
+        // command may open another conversation than the one it names.
+        self.send_pending_name(cx);
         self.run_pending_prompt(cx);
     }
 
@@ -1041,6 +1156,7 @@ impl SessionView {
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.conversation_read = false;
+        self.interrupted = false;
         self.history.clear();
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
@@ -1077,6 +1193,29 @@ impl SessionView {
             .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
         self.run_pending_actions(cx);
+        self._io = cx.spawn_in(window, async move |this, cx| {
+            apply_incoming(&this, &rx, cx).await;
+        });
+    }
+
+    /// Follow `served`, listed by this machine's server, as this tab's
+    /// session: its stand-in process goes.
+    #[cfg(all(test, unix))]
+    pub(crate) fn follow_stand_in(
+        &mut self,
+        served: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = crate::features::remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: served.into(),
+            title: served.into(),
+        };
+        let (session, rx) = crate::features::remote::follow(&at, cx).unwrap();
+        self.served = Some(served.into());
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });
@@ -1280,9 +1419,10 @@ mod tests {
             ["docker", "exec", "-i", "workspace"],
         ] {
             let launch = prefix.map(str::to_string);
-            let spec =
-                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
-                    .unwrap();
+            let spec = pi_rpc::remote_backend(&launch, None, None, &[], |file| {
+                Some(file.display().to_string())
+            })
+            .unwrap();
             let child = super::direct_agent_spec(&spec);
             let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
             assert!(!spec.args.iter().any(|arg| arg == owner));
@@ -1303,6 +1443,14 @@ mod tests {
             );
             assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
         }
+        // gentle-ai's managed install names no `gentle-shell`.
+        let managed = crate::features::backend::managed_at("/i");
+        let launch = ["wsl.exe".to_string()];
+        let spec = pi_rpc::remote_backend(&launch, Some(&managed), None, &[], |_| None).unwrap();
+        let child = super::direct_agent_spec(&spec);
+        let at = |wanted: &str| child.args.iter().position(|arg| arg == wanted).unwrap();
+        assert!(at("env") < at("GENTLE_SHELL_GPUI_GIT_OWNER=1"));
+        assert!(at("GENTLE_SHELL_GPUI_GIT_OWNER=1") < at("/i/runtime/node/bin/node"));
     }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {

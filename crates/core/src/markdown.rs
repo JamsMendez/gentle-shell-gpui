@@ -5,6 +5,9 @@
 
 use std::ops::Range;
 
+use markdown::ParseOptions;
+use markdown::mdast::Node;
+
 pub mod paths;
 mod segmentation;
 mod sent;
@@ -16,6 +19,19 @@ pub use sent::{literal_html, sent_message, trim_folded};
 /// skip looking for them.
 pub fn has_mermaid(text: &str) -> bool {
     text.contains("```mermaid") || text.contains("~~~mermaid")
+}
+
+/// Run the `markdown` parser; `None` when it can't parse `source`.
+///
+/// `markdown` 1.0.0 panics on some setext heading underlines
+/// (wooorm/markdown-rs#275) and the text often comes from a model, so the
+/// panic is caught here. Nothing the parser holds outlives the call.
+pub(crate) fn to_mdast(source: &str, options: &ParseOptions) -> Option<Node> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        markdown::to_mdast(source, options)
+    }))
+    .ok()?
+    .ok()
 }
 
 /// A fenced ` ```mermaid ` block.

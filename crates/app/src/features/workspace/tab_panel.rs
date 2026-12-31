@@ -12,8 +12,10 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
 
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
-    /// between the expanded panel and the narrow icon rail. Tabs stay visible.
+    /// between the expanded panel and the narrow icon rail. Tabs stay visible,
+    /// and hidden ones come back.
     pub(super) fn toggle_sidebar_compact(&mut self, cx: &mut Context<Self>) {
+        self.need_tabs_sidebar(cx);
         self.set_sidebar_compact(!self.sidebar_compact, cx);
     }
 
@@ -77,6 +79,7 @@ impl Workspace {
         let profile = self.layout_profiles.current_mut();
         profile.tabs_visible = true;
         profile.tabs_sidebar_hidden = false;
+        profile.tabs_sidebar = workspaces::TabsSidebar::Automatic;
         profile.tab_layout = layout;
         profile.workspace_visible = layout == TabLayout::Vertical && !self.sidebar_compact;
         self.sidebar_compact = profile.navigation_compact();
@@ -614,7 +617,7 @@ impl Workspace {
     }
 
     /// Close a set of tabs by id, built or unbuilt, in one batch.
-    fn close_tab_ids_now(
+    pub(super) fn close_tab_ids_now(
         &mut self,
         space: usize,
         ids: &[usize],
@@ -1463,6 +1466,10 @@ pub(super) mod tests {
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
                         command_center: None,
                         overlay: None,
                         floating_terminal: None,
@@ -1519,6 +1526,7 @@ pub(super) mod tests {
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
                         remote_closed: Default::default(),
+                        resuming_there: Vec::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         ciel: Default::default(),
@@ -2137,6 +2145,220 @@ pub(super) mod tests {
             let renamed = rows.iter().find(|row| row.id == tab).unwrap();
             assert_eq!(renamed.title.as_ref(), "Plan del sprint");
             assert!(rows.iter().all(|row| row.kind == PaneKind::Agent));
+        });
+    }
+
+    /// Workspace A with tab 11 shown, B with tab 21: agent tabs restored and
+    /// not built yet, vertical tabs, both groups open; agents start nothing.
+    fn restored_agents(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, gpui_kit::VisualTestContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::PaneTree;
+
+        let agent = |id| Tab {
+            id,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
+                layout: PaneTree::Leaf(SavedPane {
+                    kind: PaneKind::Agent,
+                    cwd: std::env::temp_dir(),
+                    path: None,
+                    session: None,
+                    title: None,
+                    served: None,
+                }),
+                pinned: false,
+                focused: 0,
+            }),
+        };
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                for (space, id) in [(0, 11), (1, 21)] {
+                    ws.spaces[space].sidebar_expanded = true;
+                    ws.spaces[space].tabs = vec![agent(id)];
+                }
+                ws.next_id = 100;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        draw(&mut cx);
+        (workspace, cx)
+    }
+
+    /// Types a name into the field Rename opened and confirms it with Enter;
+    /// it must be on screen to get the keys.
+    fn type_new_name(name: &str, cx: &mut gpui_kit::VisualTestContext) {
+        draw(cx);
+        cx.simulate_input(name);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+    }
+
+    /// Rename from the menu of an agent tab of another workspace, not loaded
+    /// yet: that workspace is shown, the tab is built, and the typed name is
+    /// its title.
+    #[gpui::test]
+    fn renaming_an_unloaded_tab_of_another_workspace_shows_and_builds_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = restored_agents(cx);
+        workspace.read_with(&cx, |ws, _| assert!(!ws.spaces[1].tabs[0].is_built()));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
+        });
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.current, 1, "its workspace is shown");
+            assert!(ws.spaces[1].tabs[0].is_built(), "the tab is loaded");
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(1, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
+        });
+    }
+
+    /// The icon rail has no room for a title: Rename (from the menu, here
+    /// on an unloaded tab of another workspace) floats its field beside the
+    /// tile, where it takes the name.
+    #[gpui::test]
+    fn renaming_from_the_icon_rail_shows_the_field_beside_the_tile(cx: &mut TestAppContext) {
+        rename_from_the_icon_rail_at(100, cx);
+    }
+
+    /// At 150 % interface size the field still starts in the middle of the
+    /// (larger) gap before the agent panel.
+    #[gpui::test]
+    fn renaming_from_the_icon_rail_at_150_percent_keeps_the_field_in_the_gap(
+        cx: &mut TestAppContext,
+    ) {
+        rename_from_the_icon_rail_at(150, cx);
+    }
+
+    /// Rename from the menu of the rail's tile for tab 21, at interface size
+    /// `percent`: the field floats in the middle of the gap before the agent
+    /// panel and takes the name.
+    fn rename_from_the_icon_rail_at(percent: u16, cx: &mut TestAppContext) {
+        let (workspace, mut cx) = restored_agents(cx);
+        cx.update(|_, cx| {
+            // What Settings' interface size does, without saving it: the
+            // window root makes the font size its rem size.
+            cx.global_mut::<crate::shared::themes::Themes>()
+                .interface_size = percent;
+            crate::shared::ui::apply_theme(cx);
+            cx.refresh_windows();
+            workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
+        });
+        draw(&mut cx);
+        let field = cx
+            .debug_bounds("compact-tab-rename")
+            .expect("the field is on screen");
+        let panel = cx
+            .debug_bounds("sidebar-adjacent-body")
+            .expect("the agent panel is on screen");
+        let rem = cx.update(|window, _| window.rem_size());
+        assert_eq!(rem, px(16. * f32::from(percent) / 100.), "interface size");
+        let half_gap = gpui_kit::rems(super::super::responsive::ROW_GAP / 2. / 16.).to_pixels(rem);
+        assert_eq!(
+            field.left(),
+            panel.left() - half_gap,
+            "the field starts in the middle of the gap before the agent panel"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(1, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
+        });
+    }
+
+    /// A split tab has a rail tile per pane: the field being renamed
+    /// floats beside the tile of the pane it renames, and still takes the
+    /// name when the rail appears after Rename opened it.
+    #[gpui::test]
+    fn renaming_a_split_tab_keeps_its_field_in_the_icon_rail(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+
+        let (workspace, mut cx) = restored_agents(cx);
+        let renamed = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let agent = Some((PaneKind::Agent, std::env::temp_dir()));
+                ws.split(SplitAxis::Horizontal, agent, false, window, cx);
+                ws.rename_tab_from_menu(0, 11, window, cx);
+                ws.focused_pane().unwrap()
+            })
+        });
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs[0].state.leaves().len(), 2, "split");
+            assert_eq!(ws.renaming.as_ref().map(|r| r.pane), Some(renamed));
+        });
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        let field = cx
+            .debug_bounds("compact-tab-rename")
+            .expect("the field is on screen");
+        let tile = cx
+            .debug_bounds("compact-pane-11-1")
+            .expect("the renamed pane's tile is on screen");
+        assert!(
+            field.top() < tile.bottom() && field.bottom() > tile.top(),
+            "the field floats beside the renamed pane's tile"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            assert_eq!(ws.pane_title(renamed).as_ref(), "Plan del sprint");
+        });
+    }
+
+    /// A double click on an agent tab's rail tile opens its rename field
+    /// beside the tile, and what is typed and confirmed is its title.
+    #[gpui::test]
+    fn double_clicking_a_rail_tile_renames_its_tab(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseDownEvent, MouseUpEvent};
+
+        let (workspace, mut cx) = restored_agents(cx);
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        assert!(cx.debug_bounds("compact-tab-rename").is_none());
+        let position = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the tab's tile is in the rail")
+            .center();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("compact-tab-rename").is_some(),
+            "the field floats beside the tile"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(0, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
         });
     }
 }

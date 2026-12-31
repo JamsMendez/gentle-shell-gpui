@@ -24,6 +24,39 @@ pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
 pub(super) use machine_spaces::MachineSpaces;
 
+/// How far right of a rail tile's left edge its floating rename field
+/// starts, so it begins in the middle of the gap between the rail and the
+/// agent panel: tiles are centered in the rail, so the rest of the tile and
+/// the rail's far margin add up to `(rail + tile) / 2`, then half the gap.
+const RAIL_FIELD_OFFSET: f32 =
+    (COMPACT_SIDEBAR_WIDTH + compact::TILE_WIDTH) / 2. + responsive::ROW_GAP / 2.;
+
+/// A rename field floating beside a rail tile, which has no room for it.
+/// The tile must be `relative`.
+fn rail_rename_float(selector: &'static str, field: impl IntoElement) -> impl IntoElement {
+    // Pinned to the tile's left edge (vertically centered on it): left to
+    // the tile's own `justify_center`, the wide field would start left of
+    // the window and get snapped to its margin.
+    h_flex().absolute().left_0().top_0().bottom_0().child(
+        deferred(
+            anchored().snap_to_window_with_margin(px(8.)).child(
+                h_flex()
+                    .debug_selector(move || selector.into())
+                    .occlude()
+                    .ml(rems(RAIL_FIELD_OFFSET / 16.))
+                    .w(rems(180. / 16.))
+                    .p_1()
+                    .rounded_md()
+                    .bg(ui::popover_bg())
+                    .border_1()
+                    .border_color(ui::border())
+                    .child(field),
+            ),
+        )
+        .with_priority(1),
+    )
+}
+
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
 pub(super) struct TabEntry {
@@ -134,11 +167,12 @@ fn expanded_agent_status(
         gentle_core::tab_attention::TabStatus::Running if reduce_motion => slot.child(
             Icon::new(IconName::Loader)
                 .xsmall()
-                .text_color(ui::accent()),
+                .text_color(ui::accent_icon()),
         ),
-        gentle_core::tab_attention::TabStatus::Running => {
-            slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
-        }
+        gentle_core::tab_attention::TabStatus::Running => slot.child(ui::spinner(
+            gpui_kit::component::Size::XSmall,
+            ui::accent_icon(),
+        )),
     })
 }
 
@@ -509,23 +543,10 @@ impl Workspace {
             })
             // The rail has no room for the field: it floats beside the tile.
             .when(compact && renaming, |d| {
-                d.child(
-                    deferred(
-                        anchored().snap_to_window_with_margin(px(8.)).child(
-                            h_flex()
-                                .occlude()
-                                .ml(rems(32. / 16.))
-                                .w(rems(180. / 16.))
-                                .p_1()
-                                .rounded_md()
-                                .bg(ui::popover_bg())
-                                .border_1()
-                                .border_color(ui::border())
-                                .child(self.group_rename_input(cx)),
-                        ),
-                    )
-                    .with_priority(1),
-                )
+                d.child(rail_rename_float(
+                    "compact-group-rename",
+                    self.group_rename_input(cx),
+                ))
             })
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
@@ -534,14 +555,16 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The machine (its key) whose session a tab follows: such a tab lists
-    /// under that machine, not under its workspace.
+    /// The other machine (its key) whose session a tab follows: such a tab
+    /// lists under that machine, not under its workspace. One following this
+    /// computer by another of its addresses stays under its workspace.
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
         let TabState::Built { focused, .. } = state else {
             return None;
         };
         let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
-        session.remote_session().map(|at| at.machine.clone())
+        let at = session.remote_session()?;
+        (!crate::features::remote::is_this_computer(&at.machine, cx)).then(|| at.machine.clone())
     }
 
     /// Whether open pane `id` shows a run finished unseen.
@@ -777,20 +800,29 @@ impl Workspace {
         }
     }
 
-    /// A tab's title, or the rename field while it is being renamed.
-    pub(super) fn tab_title(
+    /// The rename field of `tab`, while it is the one being renamed.
+    pub(super) fn tab_rename_input(
         &self,
         tab: &TabEntry,
-        size: f32,
-        color: Hsla,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if let Some(rename) = self
+    ) -> Option<AnyElement> {
+        self.pane_rename_input(tab.space, tab.pane, cx)
+    }
+
+    /// The rename field of `pane` in workspace `space`, while it is the
+    /// pane being renamed: a split tab's rail tiles are one per pane.
+    pub(super) fn pane_rename_input(
+        &self,
+        space: usize,
+        pane: Option<PaneId>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let rename = self
             .renaming
             .as_ref()
-            .filter(|r| tab.space == self.current && Some(r.pane) == tab.pane)
-        {
-            return div()
+            .filter(|r| space == self.current && Some(r.pane) == pane)?;
+        Some(
+            div()
                 .flex_1()
                 .min_w_0()
                 .h(rems(20. / 16.))
@@ -800,7 +832,20 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_action(cx.listener(Self::cancel_tab_rename))
                 .child(Input::new(&rename.input).appearance(false).xsmall())
-                .into_any_element();
+                .into_any_element(),
+        )
+    }
+
+    /// A tab's title, or the rename field while it is being renamed.
+    pub(super) fn tab_title(
+        &self,
+        tab: &TabEntry,
+        size: f32,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(field) = self.tab_rename_input(tab, cx) {
+            return field;
         }
         div()
             .flex_1()
@@ -816,7 +861,12 @@ impl Workspace {
 
     /// A tab's kind icon in its state's tone.
     pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        Icon::new(tab.kind.icon()).small().text_color(tab.tone())
+        let color = if tab.running && !tab.needs_you {
+            ui::accent_icon()
+        } else {
+            tab.tone()
+        };
+        Icon::new(tab.kind.icon()).small().text_color(color)
     }
 
     /// A New workspace button: the workspace switcher, like Search
