@@ -59,6 +59,7 @@ use rio_vt::teletypewriter;
 
 use crate::features::files::FileDrag;
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
+use crate::platform::reveal;
 use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
 use crate::shared::ui;
@@ -1879,7 +1880,7 @@ impl TerminalView {
             // `https` address only; another scheme opens nothing.
             links::Target::Web(url) if links::opens_in_browser(&url) => cx.open_url(&url),
             links::Target::Web(_) => {}
-            links::Target::Reveal(path) => cx.reveal_path(&path),
+            links::Target::Reveal(path) => reveal::reveal(cx, &path),
             // S7, an ordinary link: the viewer reads the file on the UI
             // thread, so it too is given a regular file or a folder only.
             links::Target::Viewer { path, line } if links::regular_or_dir(&path) => {
@@ -2092,7 +2093,7 @@ impl TerminalView {
             // S16 (PR #1310): what the opener may not have opens nothing:
             // its menu had no entry for it.
             Choice::System => {}
-            Choice::Reveal => cx.reveal_path(path),
+            Choice::Reveal => reveal::reveal(cx, path),
             // Handled above: a web link's entry.
             Choice::OpenLink => {}
         }

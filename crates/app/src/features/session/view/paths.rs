@@ -29,6 +29,7 @@ use gpui_kit::*;
 
 use super::super::{SessionEvent, SessionView};
 use crate::features::files::REVEAL;
+use crate::platform::reveal;
 use crate::shared::{language, ui};
 
 const NAME: &str = "answer-path";
@@ -363,7 +364,7 @@ pub(super) fn open_path(
 ) {
     match (found.dir, found.system_open) {
         (true, true) => cx.open_with_system(&found.path),
-        (true, false) => cx.reveal_path(&found.path),
+        (true, false) => reveal::reveal(cx, &found.path),
         (false, true) if with_system => cx.open_with_system(&found.path),
         (false, _) => {
             let open = SessionEvent::OpenFile {
@@ -413,7 +414,7 @@ pub(super) fn menu_for(
         menu
     };
     let path = found.path.clone();
-    let reveal = move |_: &ClickEvent, _: &mut Window, cx: &mut App| cx.reveal_path(&path);
+    let reveal = move |_: &ClickEvent, _: &mut Window, cx: &mut App| reveal::reveal(cx, &path);
     let path = found.path.display().to_string();
     let copy = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))

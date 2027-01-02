@@ -177,6 +177,23 @@ pub fn folder_name(folder: &str) -> &str {
         .unwrap_or(folder)
 }
 
+/// `path` as the Windows Shell (Explorer) reads it, backslashes kept: the
+/// `\\?\` prefix canonical paths take is dropped (`\\?\UNC\server\share`
+/// as `\\server\share`, `\\?\C:\x` as `C:\x`), since the Shell turns down
+/// that spelling. Any other path, a verbatim one with no other spelling
+/// (`\\?\Volume{…}`) included, comes back as it is.
+pub fn explorer_path(path: &str) -> Cow<'_, str> {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}").into();
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) => {
+            rest.into()
+        }
+        _ => path.into(),
+    }
+}
+
 /// Forward slashes, no `\\?\` prefix, no trailing slash (`/` becomes empty).
 pub(crate) fn normalize(path: &str) -> String {
     // A backslash separates folders only in a Windows path (a drive letter or
@@ -240,10 +257,55 @@ pub(crate) fn read_ansi_c(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ShellKind, absolute_folder, encode_control_characters, folder_name, read_ansi_c,
-        shell_path, within,
+        ShellKind, absolute_folder, encode_control_characters, explorer_path, folder_name,
+        read_ansi_c, shell_path, within,
     };
     use ShellKind::{Cmd, Posix, PowerShell};
+    use std::borrow::Cow;
+
+    /// A verbatim share reaches Explorer as the share itself, a WSL
+    /// distribution's files included.
+    #[test]
+    fn a_verbatim_share_reaches_explorer_as_the_share() {
+        assert_eq!(
+            explorer_path(r"\\?\UNC\wsl.localhost\Ubuntu\home\x\AGENTS.md"),
+            r"\\wsl.localhost\Ubuntu\home\x\AGENTS.md"
+        );
+        assert_eq!(explorer_path(r"\\?\UNC\server\share"), r"\\server\share");
+    }
+
+    /// A verbatim drive path reaches Explorer as the plain drive path, any
+    /// drive letter.
+    #[test]
+    fn a_verbatim_drive_path_reaches_explorer_as_the_plain_one() {
+        assert_eq!(
+            explorer_path(r"\\?\C:\Users\x\Documents"),
+            r"C:\Users\x\Documents"
+        );
+        assert_eq!(explorer_path(r"\\?\d:\repo"), r"d:\repo");
+        assert_eq!(explorer_path(r"\\?\Z:\"), r"Z:\");
+    }
+
+    /// A path Explorer already reads, or a verbatim one with no other
+    /// spelling, comes back as it is, borrowed.
+    #[test]
+    fn any_other_path_reaches_explorer_as_it_is() {
+        for path in [
+            r"C:\Users\x",
+            r"\\server\share\x",
+            "/home/x/repo",
+            r"src\main.rs",
+            "src/main.rs",
+            r"\\?\Volume{0b2c1a4e-0000-0000-0000-100000000000}\x",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\x",
+            r"\\?\1:\x",
+            "",
+        ] {
+            let spelled = explorer_path(path);
+            assert_eq!(spelled, path);
+            assert!(matches!(spelled, Cow::Borrowed(_)), "{path:?}");
+        }
+    }
 
     /// A path a shell reads as one word is typed as it is, by either shell.
     #[test]

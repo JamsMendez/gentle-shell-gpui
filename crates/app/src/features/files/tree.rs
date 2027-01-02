@@ -26,7 +26,7 @@ use super::ops::{self, ClipMode};
 use super::refs::{RefsEvent, RefsView};
 use super::{FileDrag, file_icon, status_color};
 use crate::features::git::{self, Folder, GitSnapshot};
-use crate::platform::{ides, trash};
+use crate::platform::{ides, reveal, trash};
 use crate::shared::{language, themes, ui};
 
 const ROW_HEIGHT: f32 = 26.;
@@ -1347,7 +1347,7 @@ impl FileTreeView {
             return;
         }
         let (path, _) = self.target();
-        cx.reveal_path(&path);
+        reveal::reveal(cx, &path);
     }
 
     fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -2269,7 +2269,7 @@ impl FileTreeView {
                     .icon(Icon::new(IconName::FolderInput))
                     .on_click({
                         let root = root.clone();
-                        move |_, _, cx| cx.reveal_path(&root)
+                        move |_, _, cx| reveal::reveal(cx, &root)
                     }),
             )
             .separator();

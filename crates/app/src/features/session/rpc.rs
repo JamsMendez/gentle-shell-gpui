@@ -36,6 +36,7 @@ use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
+use crate::platform::reveal;
 use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
 use gentle_core::voice::{VoiceError, VoicePhase};
@@ -2284,7 +2285,7 @@ impl SessionView {
         self.request(command, cx, move |this, result, cx| {
             if let Some(data) = this.report(result) {
                 let written = data["path"].as_str().map_or(path, PathBuf::from);
-                cx.reveal_path(&written);
+                reveal::reveal(cx, &written);
                 this.note(
                     format!("Exported the conversation to {}", written.display()),
                     cx,

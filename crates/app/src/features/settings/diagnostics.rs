@@ -13,6 +13,7 @@ use super::SettingsView;
 use super::layout::{actions, section_described};
 use crate::{
     features::diagnostics,
+    platform::reveal,
     shared::{language, ui},
 };
 
@@ -54,7 +55,7 @@ impl SettingsView {
                 .on_click(cx.listener(|_, _, _, cx| {
                     diagnostics::stop_recording(cx);
                     if let Some(path) = diagnostics::latest() {
-                        cx.reveal_path(&path);
+                        reveal::reveal(cx, &path);
                     }
                     cx.notify();
                 }))
@@ -95,7 +96,7 @@ impl SettingsView {
                             .small()
                             .icon(Icon::new(IconName::FolderOpen))
                             .label(language::text(cx, "settings.general.diagnostics.show_last"))
-                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                            .on_click(move |_, _, cx| reveal::reveal(cx, &path)),
                     )
                 })
                 .child(primary),
@@ -126,7 +127,7 @@ impl SettingsView {
                                         cx,
                                         "settings.general.diagnostics.show_crash_log",
                                     ))
-                                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                                    .on_click(move |_, _, cx| reveal::reveal(cx, &path)),
                             )
                             .child(
                                 ActionButton::new("diagnostics-crash-report")

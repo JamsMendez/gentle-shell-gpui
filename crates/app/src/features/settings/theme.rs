@@ -30,6 +30,7 @@ use super::layout::{Tone, note, section, setting, stacked, switch};
 use super::miniatures;
 use super::previews::{Choice, Group, widen_note, with_summary};
 use crate::features::session::input_style;
+use crate::platform::reveal;
 use crate::platform::video::{self, VideoError};
 use crate::shared::backdrop::custom::{self as custom_background, CustomBackground, MAX_DIM};
 use crate::shared::backdrop::model::{Fit, VideoSource};
@@ -455,7 +456,7 @@ impl SettingsView {
                 .map_err(|e| format!("{couldnt_save}: {e}"));
             let _ = this.update(cx, |this, cx| {
                 if written.is_ok() {
-                    cx.reveal_path(&path);
+                    reveal::reveal(cx, &path);
                 }
                 this.theme_note(written, cx);
             });

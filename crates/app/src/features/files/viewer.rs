@@ -35,6 +35,7 @@ use gpui_kit::*;
 
 use super::{content_language, file_icon, human_size, mermaid};
 use crate::features::git::{self, Folder};
+use crate::platform::reveal;
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
@@ -1522,7 +1523,7 @@ impl FileView {
                         .xsmall()
                         .icon(Icon::new(IconName::FolderOpen))
                         .tooltip(language::text(cx, super::tree::reveal_key()))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&folder_path))),
+                        .on_click(cx.listener(move |_, _, _, cx| reveal::reveal(cx, &folder_path))),
                 )
             })
             .child({
