@@ -42,6 +42,9 @@ Leave its `provider` and `model` out, which replace it, unless the user asks for
 - `odd-worker`: the role `gentle-ai-worker`.
 - `odd-verify`: the role `gentle-ai-verify`.
 
+When you use the native mechanism for `odd-explorer`, start the agent `Explore`: the app names each \
+subagent by what it does.
+
 The rest stays as said above: when to delegate, and who does any other task. If `run_agent` isn't \
 there or fails, use the native mechanism and say so. One that failed may have changed files: look \
 at what it did first, and delegate only what is left. What the user denied isn't left to do: \
@@ -137,7 +140,11 @@ fn claude(
         .map_err(|error| anyhow!("Claude: {error}"))?;
     // The persona block leaves the tone to the active output style. That one
     // is a setting of the user's, so its text goes with the instructions.
-    let style = read(&home.join("output-styles").join("gentleman.md"))?;
+    // gentle-ai only writes the one of the persona it was given.
+    let settings = json(&home.join("settings.json"))?;
+    let style = settings["outputStyle"].as_str().unwrap_or("Gentleman");
+    let style = format!("{}.md", style.to_lowercase());
+    let style = read(&home.join("output-styles").join(style))?;
     let style = style
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
@@ -153,7 +160,7 @@ fn claude(
     write_json(&out.join("mcp.json"), &json!({ "mcpServers": servers }))?;
 
     let path = home.join("settings.json");
-    let mut hooks = json(&path)?
+    let mut hooks = settings
         .get("hooks")
         .cloned()
         .with_context(|| format!("{} has no hooks.", path.display()))?;
@@ -172,7 +179,14 @@ fn claude(
         // Also here, because a project's own settings win over the environment
         // it starts with, and these win over them.
         let env = json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"});
-        write_json(&out.join(name), &json!({ "env": env, "hooks": hooks }))?;
+        let mut kept = json!({ "env": env, "hooks": hooks });
+        // What Claude never does, in any mode. The client starts without the
+        // user's settings, which hold these rules in a terminal. The mode and
+        // what is allowed without asking are the session's.
+        if let Some(deny) = settings.pointer("/permissions/deny") {
+            kept["permissions"] = json!({ "deny": deny });
+        }
+        write_json(&out.join(name), &kept)?;
     }
     Ok(())
 }
@@ -595,6 +609,32 @@ mod tests {
         }
     }
 
+    /// gentle-ai only writes the output style of the persona it was given.
+    #[test]
+    fn claude_gets_the_output_style_of_the_persona() {
+        let (_dir, base, out) = generated(base_5_4_0);
+        let home = base.join(".claude");
+        std::fs::remove_file(home.join("output-styles").join("gentleman.md")).unwrap();
+        write(
+            &base,
+            ".claude/output-styles/neutral.md",
+            "---\nname: Neutral\n---\n\n# Neutral Output Style\n",
+        );
+        let path = home.join("settings.json");
+        let mut settings = json(&path).unwrap();
+        settings["outputStyle"] = json!("Neutral");
+        write_json(&path, &settings).unwrap();
+
+        let program = Path::new(GENTLE_AI);
+        build(&base, &out, program, program, Path::new(ENGRAM), &[]).unwrap();
+        let prompt = read(&out, "claude/prompt.md");
+        assert!(
+            prompt.contains("\n\n# Neutral Output Style\n\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Gentleman Output Style"), "{prompt}");
+    }
+
     /// gentle-ai has Claude delegate to subagents of its own, by a table of
     /// models that isn't the user's profile.
     #[test]
@@ -624,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn hooks_run_the_given_gentle_ai_and_nothing_else_of_the_settings_stays() {
+    fn hooks_run_the_given_gentle_ai_and_only_they_and_the_deny_rules_stay() {
         let (_dir, base, out) = generated(base_5_1_0);
         let gentle_ai = r"C:\Program Files\it's\gentle-ai.exe";
         build(
@@ -667,9 +707,37 @@ mod tests {
                             {"command": "echo hi", "type": "command"},
                         ], "matcher": ""},
                     ],
-                }}),
+                }, "permissions": {"deny": ["Bash(rm -rf ~)", "Read(.env)"]}}),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_base_without_deny_rules_gets_no_permissions() {
+        for permissions in [None, Some(json!({"allow": ["Bash"]}))] {
+            let (_dir, base, out) = generated(base_5_1_0);
+            let path = base.join(".claude").join("settings.json");
+            let mut settings = json(&path).unwrap();
+            let fields = settings.as_object_mut().unwrap();
+            fields.remove("permissions");
+            if let Some(permissions) = permissions {
+                fields.insert("permissions".into(), permissions);
+            }
+            write_json(&path, &settings).unwrap();
+            build(
+                &base,
+                &out,
+                Path::new(GENTLE_AI),
+                Path::new(GENTLE_AI),
+                Path::new(ENGRAM),
+                &[],
+            )
+            .unwrap();
+            for name in ["settings.json", ROLE_SETTINGS] {
+                let settings = json(&out.join("claude").join(name)).unwrap();
+                assert_eq!(settings.get("permissions"), None, "{name}");
+            }
         }
     }
 

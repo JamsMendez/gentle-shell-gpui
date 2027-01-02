@@ -6674,11 +6674,15 @@ test('a mode chosen elsewhere while this one is answered is the one the bar keep
   assert.equal(textOf(env.chip('Permission')), 'Normal');
 });
 
-test('a mode Antigravity doesn’t have shows disabled, with why', async (t) => {
+test('Antigravity can be put in every mode, Super YOLO too', async (t) => {
   const env = await modeSheet(t, { provider: 'antigravity' });
   await env.open();
-  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, true]);
-  assert.equal(env.rows()[3].says, "Antigravity doesn't have it");
+  assert.deepEqual(env.rows().map(({ off }) => off), [false, false, false, false]);
+  assert.match(env.rows()[3].says, /No permission prompts/);
+  await byTag(env.body(), 'BUTTON')[3].click();
+  await settled();
+  assert.deepEqual(env.asked.filter(([name]) => name === 'set_permission_mode'), [['set_permission_mode', { mode: 'super-yolo' }, 's1']]);
+  assert.equal(textOf(env.chip('Permission')), 'Super YOLO');
 });
 
 test('a mode the session refuses says why, and the bar keeps the one it has', async (t) => {
@@ -11045,6 +11049,40 @@ test('a card has its way back above it, 44 px, in the phone’s language; its ×
   await classed(root, 'center-row')[0].click();
   assert.equal(history.entries.length, depth + 1, 'closed, they are no step to go back over');
 });
+
+for (const from of ['its card', 'its subagent’s card']) {
+  test(`closing a session opened from ${from} goes back to the list, ready for a new session`, async (t) => {
+    const posts = [];
+    const v = await phoneViews(t, `en-x-close-${from.length}`, (path, options) => {
+      if (path.startsWith('api/session-details?')) return answer({});
+      posts.push([path, JSON.parse(options.body)]);
+      return answer({ ok: true });
+    });
+    const { root, sources } = v;
+    const crew = { shown: [{ id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'running' }], more: 0, rev: 1 };
+    const other = doing('v', 'working');
+    sources[0].fire('machines', [boxed([doing('w', 'working', { subagents: crew }), other])]);
+    const placeholder = () => byTag(root, 'TEXTAREA')[0].placeholder;
+    const fresh = placeholder();
+    const panel = () => classed(root, 'center-panel')[0];
+    await classed(root, 'center-row')[0].click();
+    if (from !== 'its card') await classed(panel(), 'subagent')[0].click();
+    v.go('#/s/m/w');
+    await buttonNamed(root, 'Details: machine, folder, model').click();
+    await buttonNamed(v.appEl, 'Close this session…').click();
+    await buttonNamed(v.appEl, 'Close session').click();
+    await nextTurn();
+    await nextTurn();
+    assert.deepEqual(posts, [['api/close', { machine: 'm', session: 'w' }]]);
+    // Its machine may take a while to stop listing it.
+    for (const listed of [true, false]) {
+      if (!listed) sources[0].fire('machines', [boxed([other])]);
+      assert.deepEqual([headingOf(root), panel().hidden, placeholder()], ['Command center', true, fresh]);
+      assert.doesNotMatch(textOf(root), /isn’t there anymore/);
+    }
+    assert.equal(history.state.cards?.length ?? 0, 0, 'no card is left to go back over');
+  });
+}
 
 for (const [hash, above, title] of [['#/s/m/w', 'Back to the Command center', 'Command center'], ['#/spaces/folder/m/@%2Fw%2Fw', 'Back to Spaces', 'Spaces'],
   ['#/machines', 'Back to the Command center', 'Command center'], ['#/settings', 'Back to the Command center', 'Command center']]) {

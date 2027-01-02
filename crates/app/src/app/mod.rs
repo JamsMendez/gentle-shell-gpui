@@ -159,6 +159,7 @@ pub fn run(
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
         crate::shared::edge_to_edge::init(cx);
+        crate::features::session::star_prompt::init(cx);
         crate::features::genui::mode::init(cx);
         crate::features::session::input_style::init(cx);
         crate::features::session::chat_width::init(cx);
